@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "session-timeline",
   "name": "Session Timeline",
-  "version": "0.1.0",
-  "description": "A sidebar timeline of your Claude Code, Codex and Antigravity sessions in the focused workspace: a Claude Haiku info card, PR and issue badges, shared links, and screenshots you can compare before and after.",
+  "version": "0.2.0",
+  "description": "A sidebar timeline of your Claude Code, Codex and Antigravity sessions in the focused workspace, noise removed: a Claude Haiku info card with checklist progress, the questions agents wait on and agents that seem stuck, the files, commits, links and screenshots a session produced, and a before/after screenshot compare.",
   "author": {
     "name": "vananaHope",
     "url": "https://github.com/vananaHope"
@@ -21,7 +21,11 @@
       {
         "id": "timeline",
         "title": "Timeline",
-        "icon": "activity",
+        "icon": {
+          "path": "M3 12h4M17 12h4M12 3v4M12 17v4M12 9a3 3 0 1 0 0 6a3 3 0 1 0 0-6",
+          "viewBox": "0 0 24 24",
+          "mode": "stroke"
+        },
         "entry": "src/panel/main.ts",
         "ui": "html",
         "whenHidden": "keep"
@@ -93,6 +97,15 @@
         "default": 3,
         "minimum": 1,
         "maximum": 20
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "summary",
+        "text": "Timeline",
+        "icon": "activity",
+        "command": "session-timeline.toggleSidebar",
+        "tooltip": "Session Timeline"
       }
     ]
   },

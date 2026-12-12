@@ -1,7 +1,7 @@
 // The plugin's worker: answers the Timeline panel and the compare editor, watches agent tool calls
 // for screenshots, and runs Claude Haiku summaries on demand.
 import type { OrcaWorkerApi } from 'orca/worker'
-import { ANSWER_BUDGET_BYTES, pageBackward, pageForward } from './budget.ts'
+import { ANSWER_BUDGET_BYTES, fitItem, pageBackward, pageForward } from './budget.ts'
 import {
   buildDescriptor,
   newCompareToken,
@@ -10,11 +10,25 @@ import {
   writeCompareFile,
   type OwnedCompareFile
 } from './compare.ts'
+import { attentionFor, sessionStats, workspaceFiles } from './deliverables.ts'
 import { runClaude, type ClaudeRunner } from './exec.ts'
 import { findImagePaths } from './extract.ts'
-import { jsonText } from './parsers/builder.ts'
+import { runGit, sessionCommits, type GitRunner } from './git.ts'
+import { jsonText, type ParsedTranscript } from './parsers/builder.ts'
 import { defaultEnv, expandHome, normalizePath, pathApi, type LocalEnv } from './paths.ts'
-import type { CompareSide, InfoCard, Shot, TimelineData } from './protocol.ts'
+import type {
+  AttentionItem,
+  CommitRef,
+  CompareSide,
+  Deliverables,
+  FileDeliverable,
+  InfoCard,
+  LinkRef,
+  Progress,
+  SessionInfo,
+  Shot,
+  TimelineData
+} from './protocol.ts'
 import { SessionTracker, type FocusedWorkspace } from './sessions.ts'
 import {
   collectDetectedShots,
@@ -25,21 +39,34 @@ import {
   ShotRegistry,
   type DetectedImage
 } from './shots.ts'
-import { readSummarySettings, SummaryEngine, type CachedSummary } from './summary.ts'
+import { statusBarState } from './statusbar.ts'
+import { MAX_CARD_URL_CHARS, readSummarySettings, SummaryEngine, type CachedSummary } from './summary.ts'
 
 export type WorkerDeps = {
   env: LocalEnv
   runner: ClaudeRunner
   now: () => number
+  /** Runs `git`; tests pass a fake. */
+  git?: GitRunner
 }
 
 const HOOK_SHOTS_KEY = 'hookShots'
 const COMPARE_FILES_KEY = 'compareFiles'
 const MAX_HOOK_SHOTS = 300
 const SHOT_WINDOW_MS = 10 * 60 * 1000
-/** A timeline answer: turns and shots together stay within `ANSWER_BUDGET_BYTES`. */
-const TURN_BUDGET_BYTES = 384 * 1024
+/** A timeline answer: turns, shots and the first page's extras together stay within `ANSWER_BUDGET_BYTES`. */
+const TURN_BUDGET_BYTES = 352 * 1024
 const TIMELINE_SHOT_BUDGET_BYTES = 96 * 1024
+const TIMELINE_EXTRAS_BUDGET_BYTES = 48 * 1024
+/** Files, commits and links of the Deliverables tab. */
+const DELIVERABLES_BUDGET_BYTES = ANSWER_BUDGET_BYTES - 16 * 1024
+/** Commits and files a session's extras keep before the transcript changes or this time passes. */
+const EXTRAS_TTL_MS = 20 * 1000
+/** Commits a little before the first prompt and after the last activity still belong to the session. */
+const COMMIT_LEAD_MS = 2 * 60 * 1000
+const COMMIT_TAIL_MS = 10 * 60 * 1000
+const STATUS_BAR_ID = 'summary'
+const STATUS_BAR_POLL_MS = 60 * 1000
 const MAX_COMPARES = 50
 /**
  * Compare files kept on disk, newest last: a new comparison removes only older ones, so an editor
@@ -72,6 +99,30 @@ export function shotReadRoute(surface: string | undefined, compareToken: unknown
 }
 
 type HookShot = { path: string; at: number; workspaceId: string | null; terminalId: string | null }
+
+/** Files, commits and what needs the person, for one session. */
+type SessionExtras = {
+  files: FileDeliverable[]
+  commits: CommitRef[]
+  git: boolean
+  attention: AttentionItem[]
+  progress: Progress | null
+}
+
+/**
+ * The time a session's commits are looked for in: from a little before its first event to a
+ * little after its last one (now, while it runs). Null when the session has no known start.
+ */
+export function commitWindow(
+  parsed: Pick<ParsedTranscript, 'startedAt' | 'updatedAt'> | null,
+  info: Pick<SessionInfo, 'createdAt' | 'updatedAt' | 'running'> | null,
+  now: number
+): { from: number; to: number } | null {
+  const start = parsed?.startedAt ?? info?.createdAt ?? null
+  if (!start) return null
+  const end = info?.running ? now : Math.min(now, (parsed?.updatedAt ?? info?.updatedAt ?? now) + COMMIT_TAIL_MS)
+  return { from: start - COMMIT_LEAD_MS, to: Math.max(end, start) }
+}
 
 function hostError(code: string, message: string): Error {
   return Object.assign(new Error(message), { code })
@@ -238,6 +289,41 @@ export function createWorker(deps: WorkerDeps) {
       return { shots, folder: dirs[0] ?? null }
     }
 
+    /** Files and commits per session, until its transcript changes or `EXTRAS_TTL_MS` passes. */
+    const extrasCache = new Map<
+      string,
+      { stamp: string; at: number; files: FileDeliverable[]; commits: CommitRef[]; git: boolean }
+    >()
+    /** Shots each session's timeline showed last, for the card's counts. */
+    const shotCounts = new Map<string, number>()
+
+    const sessionExtras = async (focused: FocusedWorkspace, key: string): Promise<SessionExtras> => {
+      const info = tracker.info(key)
+      const parsed = tracker.transcript(key)
+      const now = deps.now()
+      const path = focused.ref.path
+      const stamp = JSON.stringify([path, parsed?.bytes ?? 0, parsed?.updatedAt ?? 0, info?.running ?? false])
+      let cached = extrasCache.get(key)
+      if (!cached || cached.stamp !== stamp || now - cached.at > EXTRAS_TTL_MS || now < cached.at) {
+        const files = workspaceFiles(parsed?.files ?? [], path, deps.env.platform)
+        const window = commitWindow(parsed, info, now)
+        const { git, commits } =
+          path && window
+            ? await sessionCommits(path, window.from, window.to, deps.git ?? runGit, deps.env.platform)
+            : { git: false, commits: [] }
+        cached = { stamp, at: now, files, commits, git }
+        extrasCache.set(key, cached)
+        if (extrasCache.size > 30) extrasCache.delete(extrasCache.keys().next().value!)
+      }
+      return {
+        files: cached.files,
+        commits: cached.commits,
+        git: cached.git,
+        attention: attentionFor(parsed, info, now),
+        progress: parsed?.progress ?? null
+      }
+    }
+
     orca.panels.handle('sessions.list', () => tracker.listSessions())
 
     orca.panels.handle('session.timeline', async ({ key: asked, before }): Promise<TimelineData> => {
@@ -261,17 +347,39 @@ export function createWorker(deps: WorkerDeps) {
         last.state = 'waiting'
       }
       let shots: Shot[] = []
+      let extras: Pick<TimelineData, 'commits' | 'attention' | 'progress' | 'stats'> = {
+        commits: [],
+        attention: [],
+        progress: null,
+        stats: null
+      }
       if (cursor === null) {
         const listed = await workspaceShots(focused, key)
         const from = (parsed?.startedAt ?? info?.createdAt ?? 0) - SHOT_WINDOW_MS
         const to = (info?.running ? deps.now() : (parsed?.updatedAt ?? info?.updatedAt ?? deps.now())) + SHOT_WINDOW_MS
         const inSession = listed.shots.filter((s) => s.source === 'transcript' || (s.at >= from && s.at <= to))
         shots = pageForward(inSession, 0, TIMELINE_SHOT_BUDGET_BYTES).page
+        shotCounts.set(key, inSession.length)
+        const found = await sessionExtras(focused, key)
+        extras = fitItem(
+          {
+            commits: found.commits,
+            attention: found.attention,
+            progress: found.progress,
+            stats: sessionStats(parsed, {
+              files: found.files.length,
+              commits: found.commits.length,
+              shots: inSession.length
+            })
+          },
+          TIMELINE_EXTRAS_BUDGET_BYTES
+        )
       }
       return {
         session: info,
         turns,
         shots,
+        ...extras,
         userPromptCount: parsed?.userPromptCount ?? 0,
         olderCursor: start > 0 ? start : null,
         totalTurns: all.length,
@@ -283,14 +391,47 @@ export function createWorker(deps: WorkerDeps) {
     orca.panels.handle('session.summary', async ({ key: asked, force, allowSummarize }) => {
       const session = await focusedSession(asked)
       if (!session) throw notInWorkspace()
-      const { key } = session
+      const { key, focused } = session
       const info = tracker.info(key)
       const parsed = tracker.transcript(key)
       const title = parsed?.title ?? info?.title ?? key
-      return engine.card({ key, title, parsed }, readSummarySettings(await settings()), {
+      const found = await sessionExtras(focused, key)
+      const stats = sessionStats(parsed, {
+        files: found.files.length,
+        commits: found.commits.length,
+        shots: shotCounts.get(key) ?? 0
+      })
+      return engine.card({ key, title, parsed, stats }, readSummarySettings(await settings()), {
         force: force === true,
         allowStart: allowSummarize === true
       })
+    })
+
+    orca.panels.handle('session.deliverables', async ({ key: asked }): Promise<Deliverables> => {
+      const session = await focusedSession(asked)
+      if (!session) throw notInWorkspace()
+      const found = await sessionExtras(session.focused, session.key)
+      const links: LinkRef[] = (tracker.transcript(session.key)?.links ?? []).filter(
+        (l) => typeof l.url === 'string' && l.url.length <= MAX_CARD_URL_CHARS
+      )
+      return fitItem({ files: found.files, commits: found.commits, links, git: found.git }, DELIVERABLES_BUDGET_BYTES)
+    })
+
+    orca.panels.handle('file.open', async ({ key: asked, path }) => {
+      const session = await focusedSession(asked)
+      if (!session) throw notInWorkspace()
+      const { focused } = session
+      // Only a file this session's deliverables list names, in the focused workspace: the frame cannot name any other.
+      const found = await sessionExtras(focused, session.key)
+      const file = typeof path === 'string' ? found.files.find((f) => f.path === path) : undefined
+      if (!file || !focused.ref.id) throw hostError('not_permitted', 'That file is not one this session wrote')
+      try {
+        await orca.host.call('editor.open', { workspaceId: focused.ref.id, path: file.path })
+      } catch (error) {
+        if (!focused.contextId || focused.contextId === focused.ref.id) throw error
+        await orca.host.call('editor.open', { workspaceId: focused.contextId, path: file.path })
+      }
+      return { opened: true }
     })
 
     orca.panels.handle('active.list', async () => ({ workspaces: await tracker.activeWorkspaces() }))
@@ -392,6 +533,34 @@ export function createWorker(deps: WorkerDeps) {
       return { before: found.before, after: found.after }
     })
 
+    // ---- status bar: who waits on the person, in every workspace, even while the panel is closed ----
+    let statusShown = ''
+    let statusTimer: ReturnType<typeof setTimeout> | null = null
+    let statusRunning: Promise<void> | null = null
+    const updateStatusBar = async () => {
+      if (closing || !orca.host.has('statusBar.update')) return
+      const agents = (await tracker.activeWorkspaces()).flatMap((w) => w.agents)
+      const next = statusBarState(agents)
+      const stamp = JSON.stringify(next)
+      if (stamp === statusShown || closing) return
+      await orca.host.call('statusBar.update', { id: STATUS_BAR_ID, icon: 'activity', visible: true, ...next })
+      statusShown = stamp
+    }
+    const statusSoon = () => {
+      if (statusTimer || closing) return
+      statusTimer = setTimeout(() => {
+        statusTimer = null
+        if (statusRunning) return statusSoon()
+        statusRunning = updateStatusBar()
+          .catch((error) => log(`status bar update failed: ${error instanceof Error ? error.message : String(error)}`))
+          .finally(() => {
+            statusRunning = null
+          })
+      }, 500)
+    }
+    const statusPoll = setInterval(statusSoon, STATUS_BAR_POLL_MS)
+    statusSoon()
+
     // ---- events ----
     orca.events.on('workspace.changed', () => {
       focusCache = null
@@ -400,9 +569,16 @@ export function createWorker(deps: WorkerDeps) {
     orca.events.on('agent.status.changed', () => {
       postSoon('sessions.changed', 'agent')
       postSoon('active.changed', 'agent')
+      statusSoon()
     })
-    orca.events.on('workspace.created', () => postSoon('active.changed', 'created'))
-    orca.events.on('workspace.removed', () => postSoon('active.changed', 'removed'))
+    orca.events.on('workspace.created', () => {
+      postSoon('active.changed', 'created')
+      statusSoon()
+    })
+    orca.events.on('workspace.removed', () => {
+      postSoon('active.changed', 'removed')
+      statusSoon()
+    })
 
     // ---- hook: observe tool results for images; never blocks the agent ----
     let hookQueue: Promise<void> = Promise.resolve()
@@ -471,6 +647,9 @@ export function createWorker(deps: WorkerDeps) {
       engine.dispose()
       for (const timer of timers.values()) clearTimeout(timer)
       timers.clear()
+      clearInterval(statusPoll)
+      if (statusTimer) clearTimeout(statusTimer)
+      statusTimer = null
       for (const token of [...compares.keys()]) forgetCompare(token)
       await cleanupOwned().catch(() => undefined)
     }

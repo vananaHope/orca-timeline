@@ -10,7 +10,7 @@ import {
   TimelineRefreshGate,
   type PanelView
 } from './refresh'
-import { buildTimeline, joinOlderPage, mergeTurnPages, refreshTimeline, toggleFold } from './timeline'
+import { buildTimeline, filterCount, joinOlderPage, mergeTurnPages, refreshTimeline, toggleFold } from './timeline'
 
 const BASE = new Date(2026, 11, 12, 9, 0).getTime()
 const min = (m: number) => BASE + m * 60_000
@@ -48,7 +48,9 @@ function kinds(items: ReturnType<typeof buildTimeline>): string[] {
         ? `${i.open ? '-' : '+'}${i.count}`
         : i.kind === 'gap'
           ? `gap${i.label}`
-          : i.kind
+          : i.kind === 'commit'
+            ? `c:${i.commit.short}`
+            : i.kind
   )
 }
 
@@ -133,7 +135,7 @@ test('refresh: Haiku may start only while the Timeline tab shows in a visible pa
   })
   assert.equal(canSummarize(view()), true)
   assert.equal(canSummarize(view({ visible: false })), false, 'hidden (whenHidden: keep)')
-  assert.equal(canSummarize(view({ tab: 'shots' })), false, 'Shots tab')
+  assert.equal(canSummarize(view({ tab: 'deliverables' })), false, 'Deliverables tab')
   assert.equal(canSummarize(view({ view: 'active' })), false, 'All active')
   assert.equal(isFrameVisible({ visibilityState: 'visible' }, { innerWidth: 320, innerHeight: 600 }), true)
   assert.equal(isFrameVisible({ visibilityState: 'hidden' }, { innerWidth: 320, innerHeight: 600 }), false)
@@ -145,10 +147,10 @@ test('refresh: changes heard while the Timeline is out of sight load once, when 
   const shown: PanelView = { visible: true, view: 'session', tab: 'timeline' }
   assert.equal(gate.request(shown), true, 'visible Timeline: load now')
   assert.equal(gate.request({ ...shown, visible: false }), false, 'hidden: kept')
-  assert.equal(gate.request({ ...shown, tab: 'shots' }), false, 'Shots: kept')
+  assert.equal(gate.request({ ...shown, tab: 'deliverables' }), false, 'Deliverables: kept')
   assert.equal(gate.request({ ...shown, view: 'active' }), false, 'All active: kept')
   assert.equal(gate.hasPending, true)
-  assert.equal(gate.resume({ ...shown, tab: 'shots' }), false, 'still not on Timeline')
+  assert.equal(gate.resume({ ...shown, tab: 'deliverables' }), false, 'still not on Timeline')
   assert.equal(gate.resume(shown), true, 'back on Timeline: one load')
   assert.equal(gate.resume(shown), false, 'nothing kept any more')
   assert.equal(gate.hasPending, false)
@@ -192,6 +194,10 @@ function page(turns: Turn[], window: number, olderCursor: number | null): Timeli
     session: { key: 'claude:s' } as TimelineData['session'],
     turns,
     shots: [],
+    commits: [],
+    attention: [],
+    progress: null,
+    stats: null,
     userPromptCount: 0,
     olderCursor,
     totalTurns: turns.length,
@@ -243,4 +249,36 @@ test('inline compare: a pair is asked for once; after a failure only Retry or an
   assert.deepEqual(gate.stateOf('a|b'), { kind: 'idle' })
   assert.equal(gate.succeed('c|d'), true)
   assert.deepEqual(gate.stateOf('c|d'), { kind: 'idle' })
+})
+
+test('timeline: commits show in place; filters keep questions, shots, files or commits, and fold nothing', () => {
+  const turns = [
+    turn(0, 'user', 0),
+    { ...turn(1, 'assistant', 1), files: ['src/a.ts'] },
+    turn(2, 'assistant', 2),
+    turn(3, 'assistant', 3, 'asked'),
+    turn(4, 'assistant', 4)
+  ]
+  const commits = [{ hash: 'f'.repeat(40), short: 'fffffff', subject: 'feat', at: min(5), files: 1 }]
+  const base = { now: min(30), gapMs: 60 * 60_000, expanded: new Set<string>(), commits }
+  assert.deepEqual(kinds(buildTimeline(turns, [shot], base)), [
+    'now',
+    'date',
+    'shot',
+    'c:fffffff',
+    't4',
+    't3',
+    't2',
+    '+1',
+    't0'
+  ])
+  assert.deepEqual(kinds(buildTimeline(turns, [shot], { ...base, filter: 'questions' })), ['now', 'date', 't3'])
+  assert.deepEqual(kinds(buildTimeline(turns, [shot], { ...base, filter: 'shots' })), ['now', 'date', 'shot'])
+  assert.deepEqual(kinds(buildTimeline(turns, [shot], { ...base, filter: 'files' })), ['now', 'date', 't1'])
+  assert.deepEqual(kinds(buildTimeline(turns, [shot], { ...base, filter: 'commits' })), ['now', 'date', 'c:fffffff'])
+  assert.equal(filterCount(turns, [shot], commits, 'all'), 7)
+  assert.equal(filterCount(turns, [shot], commits, 'questions'), 1)
+  assert.equal(filterCount(turns, [shot], commits, 'shots'), 1)
+  assert.equal(filterCount(turns, [shot], commits, 'files'), 1)
+  assert.equal(filterCount(turns, [shot], commits, 'commits'), 1)
 })

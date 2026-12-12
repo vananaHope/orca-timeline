@@ -1,13 +1,14 @@
 // Runs the worker's activate(orca) over Orca's mock host, with fixture transcripts and a fake Haiku.
-import { existsSync, readdirSync, readFileSync, utimesSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, utimesSync } from 'node:fs'
 import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { JsonValue } from 'orca'
 import { ANSWER_BUDGET_BYTES, jsonBytes } from './budget.ts'
 import type { ClaudeRunner } from './exec.ts'
+import type { GitRunner } from './git.ts'
 import type { InfoCard } from './protocol.ts'
-import { claudeEntries, iso, png, sandbox, T0, write, writeClaude } from './test-fixtures.ts'
-import { createWorker, KEEP_COMPARE_FILES, shotReadRoute } from './worker.ts'
+import { claudeEntries, claudeNoisyEntries, iso, png, sandbox, T0, write, writeClaude } from './test-fixtures.ts'
+import { commitWindow, createWorker, KEEP_COMPARE_FILES, shotReadRoute } from './worker.ts'
 
 const NOW = T0 + 80 * 60_000
 
@@ -21,11 +22,18 @@ async function until(check: () => boolean, label: string, ms = 3000): Promise<vo
 
 const HAIKU_ANSWER = '{"goal":"다크 모드 완성","status":"PR 리뷰 대기","nextStep":"PR #34 병합 여부 결정"}'
 
-function setup(options: { runner?: ClaudeRunner; storage?: Record<string, JsonValue> } = {}) {
+function setup(
+  options: {
+    runner?: ClaudeRunner
+    storage?: Record<string, JsonValue>
+    git?: GitRunner
+    entries?: (ws: string) => unknown[]
+  } = {}
+) {
   const box = sandbox()
   const ws = join(box.root, 'ws')
   const screenshots = join(box.root, 'screenshots')
-  writeClaude(box.env, ws, 's1')
+  writeClaude(box.env, ws, 's1', options.entries?.(ws))
   write(join(ws, 'shots', 'after-dark.png'), png())
   const folderShot = write(join(screenshots, 'app', 'header.png'), png())
   write(join(screenshots, 'app', 'header.txt'), 'Header before\nOld colours')
@@ -35,6 +43,7 @@ function setup(options: { runner?: ClaudeRunner; storage?: Record<string, JsonVa
   const worker = createWorker({
     env: box.env,
     now: () => NOW,
+    ...(options.git ? { git: options.git } : {}),
     runner:
       options.runner ??
       (async (prompt) => {
@@ -93,6 +102,7 @@ function setup(options: { runner?: ClaudeRunner; storage?: Record<string, JsonVa
         truncated: false
       },
       'editor.open': { opened: true },
+      'statusBar.update': { ok: true },
       'terminal.focus': { focused: true },
       'workspace.open': { opened: true }
     }
@@ -141,7 +151,12 @@ test('worker: sessions, timeline, Info Card with a lazy Haiku run, shots and chu
     const card = await worker.request('session.summary', { key: 'claude:s1', allowSummarize: true })
     assert.equal(card.pending, true)
     assert.equal(card.engine, 'rules')
-    assert.ok(card.references.some((r) => r.kind === 'pr' && r.number === 34))
+    assert.equal('references' in card, false, 'the card has no PR or issue badges')
+    assert.ok(
+      card.links.some((l) => l.url.endsWith('/pull/34')),
+      'a PR link stays among the links'
+    )
+    assert.equal(card.stats.turnCount, timeline.turns.length)
     await until(() => worker.posts.some((p) => p.event === 'summary.updated'), 'summary.updated')
     const updated = worker.posts.find((p) => p.event === 'summary.updated')!.payload as InfoCard
     assert.equal(updated.goal, '다크 모드 완성')
@@ -651,6 +666,146 @@ test('worker: All active, jumps, events and commands', async () => {
 
     assert.match(String(await worker.command('session-timeline.refreshSummary')), /summary/)
     assert.match(String(await worker.command('session-timeline.cleanupCompare')), /removed 0/)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    box.dispose()
+  }
+})
+
+test('worker: commits are looked for from just before the first event to just after the last', () => {
+  assert.equal(commitWindow(null, null, NOW), null)
+  assert.deepEqual(commitWindow({ startedAt: T0, updatedAt: T0 + 60_000 }, null, NOW), {
+    from: T0 - 2 * 60_000,
+    to: T0 + 11 * 60_000
+  })
+  assert.deepEqual(
+    commitWindow({ startedAt: T0, updatedAt: T0 + 60_000 }, { createdAt: T0, updatedAt: T0, running: true }, NOW),
+    { from: T0 - 2 * 60_000, to: NOW },
+    'a running session reaches now'
+  )
+})
+
+test('worker: the timeline carries counts, progress, attention and commits; Deliverables lists files, commits and links', async () => {
+  const gitCalls: { args: readonly string[]; cwd: string }[] = []
+  const R = '\x1e'
+  const F = '\x1f'
+  const git: GitRunner = async (args, cwd) => {
+    gitCalls.push({ args, cwd })
+    return `${R}${'c'.repeat(40)}${F}ccccccc${F}${Math.floor((T0 + 8 * 60_000) / 1000)}${F}feat: progress bar\n\ndocs/progress.md\n`
+  }
+  const {
+    box,
+    ws,
+    host,
+    worker: w
+  } = setup({ git, entries: (dir) => claudeNoisyEntries(dir.replace(/\\/g, '/'), 's1') })
+  mkdirSync(join(ws, '.git'), { recursive: true })
+  write(join(ws, 'docs', 'progress.md'), '# progress')
+  write(join(ws, 'src', 'panel', 'bar.ts'), 'export {}')
+  const worker = await mountWorker({ default: w.activate, deactivate: w.deactivate }, { host })
+  try {
+    await worker.request('sessions.list')
+    const timeline = await worker.request('session.timeline', { key: 'claude:s1' })
+    assert.ok(
+      timeline.turns.every((t) => !/NO_REPLY|\[Orca|SOUL\.md|<system-reminder/.test(t.text)),
+      'no noise in the turns'
+    )
+    assert.equal(timeline.progress?.percent, 33)
+    assert.deepEqual(
+      timeline.attention.map((a) => [a.kind, a.reason, a.title, a.terminalId]),
+      [['question', 'asked', 'Which colour should done steps use?', 'term-1']]
+    )
+    assert.deepEqual(
+      timeline.commits.map((c) => c.subject),
+      ['feat: progress bar']
+    )
+    assert.deepEqual(timeline.stats, {
+      turnCount: timeline.turns.length,
+      fileCount: 2,
+      commitCount: 1,
+      shotCount: timeline.shots.length,
+      activeMs: timeline.stats!.activeMs
+    })
+    assert.equal(gitCalls.length, 1)
+    assert.equal(gitCalls[0]!.cwd, ws)
+
+    const card = await worker.request('session.summary', { key: 'claude:s1' })
+    assert.equal(card.stats.fileCount, 2)
+    assert.equal(card.stats.commitCount, 1)
+    assert.equal(card.progress?.total, 3)
+
+    const deliverables = await worker.request('session.deliverables', { key: 'claude:s1' })
+    assert.deepEqual(
+      deliverables.files.map((f) => [f.path, f.kind, f.markdown]),
+      [
+        ['src/panel/bar.ts', 'edit', false],
+        ['docs/progress.md', 'write', true]
+      ]
+    )
+    assert.equal(deliverables.git, true)
+    assert.equal(deliverables.commits.length, 1)
+    assert.equal(gitCalls.length, 1, 'commits are cached while the transcript stays the same')
+
+    assert.deepEqual(await worker.request('file.open', { key: 'claude:s1', path: 'docs/progress.md' }), {
+      opened: true
+    })
+    assert.deepEqual(host.callsOf('editor.open').at(-1), { workspaceId: 'wl-1', path: 'docs/progress.md' })
+    await assert.rejects(
+      worker.request('file.open', { key: 'claude:s1', path: '../secret.md' }),
+      /not one this session wrote/
+    )
+    await assert.rejects(
+      worker.request('file.open', { key: 'claude:s1', path: 'package.json' }),
+      /not one this session wrote/
+    )
+    await assert.rejects(
+      worker.request('session.deliverables', { key: 'claude:other' }),
+      /not in the focused workspace/
+    )
+    assert.ok(jsonBytes(timeline) < ANSWER_BUDGET_BYTES)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    box.dispose()
+  }
+})
+
+test('worker: the status bar shows who waits, live, even with no panel open', async () => {
+  const { box, host, worker: w } = setup()
+  const worker = await mountWorker({ default: w.activate, deactivate: w.deactivate }, { host })
+  try {
+    await until(() => host.callsOf('statusBar.update').length > 0, 'statusBar.update', 4000)
+    assert.deepEqual(host.callsOf('statusBar.update').at(-1), {
+      id: 'summary',
+      icon: 'activity',
+      visible: true,
+      text: '? 1 waiting',
+      tone: 'accent',
+      tooltip: 'Session Timeline: 1 agent needs you, 1 running. Click to open the Timeline.'
+    })
+    host.respond('agents.list', {
+      agents: [
+        {
+          terminalId: 'term-1',
+          title: 'Claude',
+          agent: 'claude',
+          state: 'working',
+          stateStartedAt: NOW,
+          sessionId: 's1'
+        },
+        { terminalId: 'term-2', title: 'Codex', agent: 'codex', state: 'working', stateStartedAt: NOW }
+      ]
+    })
+    await worker.emit('agent.status.changed', { workspaceId: 'ctx-1', paneKey: 'p', state: 'working', receivedAt: NOW })
+    await until(
+      () => (host.callsOf('statusBar.update').at(-1) as { text?: string } | undefined)?.text === '2 active',
+      'the badge follows the agents'
+    )
+    const calls = host.callsOf('statusBar.update').length
+    await worker.emit('agent.status.changed', { workspaceId: 'ctx-1', paneKey: 'p', state: 'working', receivedAt: NOW })
+    await new Promise((resolve) => setTimeout(resolve, 700))
+    assert.equal(host.callsOf('statusBar.update').length, calls, 'an unchanged badge is not sent again')
     assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()

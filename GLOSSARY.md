@@ -13,8 +13,28 @@ What one speaker said or did before the other spoke again: the person's prompt, 
 _Avoid_: message, step, event
 
 **Info Card**
-The summary at the top of a Session's Timeline: goal, status, next step, pull request and issue badges, and shared links. Its goal, status and next step come from Claude Haiku; everything else from rules.
+The summary at the top of a Session's Timeline: goal, status and next step, Session Stats, the Progress bar, and shared links folded behind `Links (N)`. Its goal, status and next step come from Claude Haiku; everything else from rules. It shows no pull request or issue badges.
 _Avoid_: summary panel, recap
+
+**Session Stats**
+The counts on the Info Card: Turns, files written, commits made while the Session ran, Shots, and active time (gaps longer than five minutes left out).
+_Avoid_: metrics, usage
+
+**Progress**
+The agent's own latest checklist (`TodoWrite`, `TaskCreate`/`TaskUpdate`, `update_plan`, `update_steps`) drawn as a segmented bar: done, in progress, blocked and pending steps, with "N of M steps done". Absent when the agent never kept one.
+_Avoid_: tasks, todo (the agent's tool names), percent complete
+
+**Attention**
+What in a Session needs the person now. A **Question** is a question tool the agent waits on, or the last message of an agent that waits; a **Stuck** agent is blocked, has worked with no activity for 15 minutes, or failed its last 3 tool calls in a row. Questions are blue, Stuck is red.
+_Avoid_: alert, notification, blocker
+
+**Deliverables**
+What a Session produced: its Shots, the workspace files its tools wrote or edited, the commits made while it ran, and the links it shared.
+_Avoid_: artifacts, outputs, changes
+
+**Noise**
+Text in a transcript nobody typed to the conversation: injected reminders and metadata, Orca notices, `NO_REPLY` answers and agent-mail wrappers. Removed from Turns before they are shown or summarized; agent mail folds to its subject.
+_Avoid_: system messages, garbage
 
 **Shot**
 A screenshot with a title, a note and a time, from the screenshots folder or detected in what an agent did.

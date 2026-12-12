@@ -62,6 +62,34 @@ class MessageDeduper {
   }
 }
 
+/**
+ * Whether a Codex tool output reports success: a JSON `metadata.exit_code`, an `Exit code: N`
+ * line, or a failed status; anything else counts as success.
+ */
+export function codexOutputOk(output: unknown): boolean {
+  let value: unknown = output
+  if (typeof value === 'string' && value.trim().startsWith('{')) {
+    try {
+      value = JSON.parse(value)
+    } catch {
+      // plain text
+    }
+  }
+  const record = asRecord(value)
+  if (record) {
+    const meta = asRecord(record.metadata)
+    const code = meta?.exit_code ?? record.exit_code ?? record.exitCode
+    if (typeof code === 'number') return code === 0
+    if (typeof record.success === 'boolean') return record.success
+    const status = asString(record.status)
+    if (status) return !/fail|error/i.test(status)
+    if (typeof record.output === 'string') return codexOutputOk(record.output)
+    return true
+  }
+  const m = typeof value === 'string' ? /^(?:Exit code|Process exited with code):?\s*(-?\d+)/im.exec(value) : null
+  return m ? Number(m[1]) === 0 : true
+}
+
 /** Codex's shell tool names, folded into one so a turn lists `shell` once whichever source named it. */
 function toolName(name: string): string {
   return /^(shell|exec_command|shell_command|local_shell|container\.exec)$/i.test(name) ? 'shell' : name
@@ -109,10 +137,14 @@ export function parseCodexEntries(
       else if (itemType === 'AgentMessage') assistant(itemText(item.content), 'item', at)
       else if (itemType === 'CommandExecution') {
         builder.tool('shell', at)
+        builder.toolResult(at, codexOutputOk(item))
         builder.toolText(jsonText(item), at)
       } else if (itemType === 'FileChange') {
-        builder.tool('apply_patch', at)
+        builder.tool('apply_patch', at, { input: item })
+        builder.toolResult(at, codexOutputOk({ status: item.status }))
         builder.toolText(jsonText(item), at)
+      } else if (itemType === 'TodoList' || itemType === 'Plan') {
+        builder.tool('update_plan', at, { input: { items: item.items ?? item.plan ?? item.steps } })
       } else if (itemType === 'Extension' || itemType === 'McpToolCall' || itemType === 'WebSearch') {
         builder.tool(asString(item.kind) ?? itemType, at)
         builder.toolText(jsonText(item), at)
@@ -132,9 +164,11 @@ export function parseCodexEntries(
       else if (role === 'assistant') assistant(text, 'response', at)
     } else if (payloadType === 'function_call' || payloadType === 'custom_tool_call') {
       const name = asString(payload.name) ?? 'tool'
-      builder.tool(toolName(name), at, { asks: ASK_TOOLS.test(name) })
-      builder.toolText(jsonText(payload.arguments ?? payload.input), at)
+      const input = payload.arguments ?? payload.input
+      builder.tool(toolName(name), at, { asks: ASK_TOOLS.test(name), input })
+      builder.toolText(jsonText(input), at)
     } else if (payloadType === 'function_call_output' || payloadType === 'custom_tool_call_output') {
+      builder.toolResult(at, codexOutputOk(payload.output))
       builder.toolText(jsonText(payload.output), at)
     }
   }

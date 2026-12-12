@@ -1,6 +1,15 @@
 // Shared by the three parsers: reads JSONL, folds messages into turns, collects links and image paths.
 import { closeSync, openSync, readFileSync, readSync, statSync } from 'node:fs'
 import {
+  askedQuestion,
+  fileTouches,
+  progressEvent,
+  ProgressTracker,
+  type AskedQuestion,
+  type FileTouch
+} from '../activity.ts'
+import { cleanMessage, isSilentReply } from '../clean.ts'
+import {
   endsWithQuestion,
   findImagePaths,
   findReferences,
@@ -8,7 +17,7 @@ import {
   mergeReferences,
   preview
 } from '../extract.ts'
-import type { AgentKind, IssueRef, LinkRef, Turn } from '../protocol.ts'
+import type { AgentKind, IssueRef, LinkRef, Progress, Turn } from '../protocol.ts'
 import { redact } from '../redact.ts'
 
 export type ParsedTranscript = {
@@ -38,7 +47,24 @@ export type ParsedTranscript = {
    * The tail of a growing huge file slides, so turns parsed from different offsets are different lists.
    */
   tailStart: number
+  /** The agent's newest to-do checklist, or null when it never kept one. */
+  progress: Progress | null
+  /** Files the agent's tools wrote or edited, newest touch per path, newest first, as the tools named them. */
+  files: (FileTouch & { at: number })[]
+  /** A question tool call nothing came after yet: the agent waits on the answer. */
+  openQuestion: (AskedQuestion & { at: number }) | null
+  /** Tool calls that failed in a row at the end of the parsed range. */
+  failureStreak: number
+  /** Time with activity: gaps between events count up to `ACTIVE_GAP_MS` each. */
+  activeMs: number
 }
+
+/** A pause longer than this between two events counts as this much active time. */
+export const ACTIVE_GAP_MS = 5 * 60 * 1000
+/** Files a transcript keeps, newest first. */
+export const MAX_FILES = 500
+/** Files one turn lists. */
+export const MAX_TURN_FILES = 12
 
 /** Largest transcript the worker parses whole; bigger files are read from their tail. */
 export const MAX_TRANSCRIPT_BYTES = 24 * 1024 * 1024
@@ -158,6 +184,12 @@ export class TurnBuilder {
   private readonly refs: IssueRef[] = []
   private readonly images = new Map<string, number>()
   private current: (Turn & { texts: string[]; moreTools: number }) | null = null
+  private readonly progress = new ProgressTracker()
+  private readonly files = new Map<string, FileTouch & { at: number }>()
+  private openQuestion: (AskedQuestion & { at: number }) | null = null
+  private failureStreak = 0
+  private lastActive: number | null = null
+  private activeMs = 0
   userPromptCount = 0
   readonly promptTimes: number[] = []
   firstPrompt: string | null = null
@@ -184,6 +216,11 @@ export class TurnBuilder {
   private touch(at: number) {
     if (this.startedAt === null || at < this.startedAt) this.startedAt = at
     if (this.updatedAt === null || at > this.updatedAt) this.updatedAt = at
+    if (at > 0) {
+      if (this.lastActive !== null && at > this.lastActive)
+        this.activeMs += Math.min(at - this.lastActive, ACTIVE_GAP_MS)
+      if (this.lastActive === null || at > this.lastActive) this.lastActive = at
+    }
   }
 
   private flush() {
@@ -199,8 +236,10 @@ export class TurnBuilder {
   }
 
   user(text: string, at: number) {
-    const clean = text.trim()
+    // Injected blocks, Orca notices and mail boilerplate go: a turn of nothing else is no turn.
+    const clean = cleanMessage(text)
     if (!clean) return
+    this.openQuestion = null
     this.flush()
     this.touch(at)
     this.userPromptCount += 1
@@ -239,16 +278,20 @@ export class TurnBuilder {
   }
 
   assistantText(text: string, at: number) {
-    const clean = text.trim()
-    if (!clean) return
+    const clean = cleanMessage(text)
+    // `NO_REPLY`: the agent chose to say nothing; a turn with only that is no turn.
+    if (!clean || isSilentReply(clean)) return
+    this.openQuestion = null
     // Each assistant message is its own turn; the tools it calls next belong to it.
     if (this.current?.role === 'assistant' && this.current.texts.length) this.flush()
     this.assistantTurn(at).texts.push(clean)
     this.scan(clean, at)
   }
 
-  tool(name: string, at: number, opts: { asks?: boolean; waits?: boolean } = {}) {
+  tool(name: string, at: number, opts: { asks?: boolean; waits?: boolean; input?: unknown } = {}) {
     const turn = this.assistantTurn(at)
+    this.openQuestion = null
+    if (opts.input !== undefined) this.activity(turn, name, opts.input, at, opts.asks === true)
     const clean = name.length > MAX_TOOL_NAME_CHARS ? `${name.slice(0, MAX_TOOL_NAME_CHARS - 1)}…` : name
     if (!turn.tools.includes(clean)) {
       if (turn.tools.length < MAX_TOOLS_PER_TURN) turn.tools.push(clean)
@@ -256,6 +299,30 @@ export class TurnBuilder {
     }
     if (opts.waits) turn.state = 'waiting'
     else if (opts.asks && turn.state !== 'waiting') turn.state = 'asked'
+  }
+
+  /** What a tool call's input says: checklist changes, files written, the question it asks. */
+  private activity(turn: Turn, name: string, input: unknown, at: number, asks: boolean) {
+    const progress = progressEvent(name, input)
+    if (progress) this.progress.apply(progress, at)
+    for (const file of fileTouches(name, input)) {
+      this.files.delete(file.path)
+      this.files.set(file.path, { ...file, at })
+      if (file.kind === 'delete') continue
+      const list = (turn.files ??= [])
+      if (!list.includes(file.path) && list.length < MAX_TURN_FILES) list.push(file.path)
+    }
+    if (asks) {
+      const question = askedQuestion(input)
+      if (question) this.openQuestion = { ...question, at }
+    }
+  }
+
+  /** A tool call ended: an answered question closes, and failures in a row are counted. */
+  toolResult(at: number, ok: boolean, closesQuestion = true) {
+    this.touch(at)
+    if (closesQuestion) this.openQuestion = null
+    this.failureStreak = ok ? 0 : this.failureStreak + 1
   }
 
   /** Tool input or output: image paths and GitHub links only (plain URLs there are mostly noise). */
@@ -299,7 +366,12 @@ export class TurnBuilder {
       updatedAt: this.updatedAt,
       truncated: false,
       bytes: 0,
-      tailStart: 0
+      tailStart: 0,
+      progress: this.progress.snapshot(),
+      files: [...this.files.values()].reverse().slice(0, MAX_FILES),
+      openQuestion: this.openQuestion,
+      failureStreak: this.failureStreak,
+      activeMs: this.activeMs
     }
   }
 }

@@ -4,7 +4,7 @@ export type PanelView = {
   /** The person can see the panel now. */
   visible: boolean
   view: 'session' | 'active'
-  tab: 'timeline' | 'shots'
+  tab: 'timeline' | 'deliverables'
 }
 
 /** True while the person sees the Timeline tab: the only time a summary may start by itself. */
@@ -15,7 +15,7 @@ export function canSummarize(view: PanelView): boolean {
 /**
  * A panel kept alive while hidden (`whenHidden: keep`) hears every agent event. Session loads
  * (timeline and Info Card) run only while the Timeline shows; changes heard while it is hidden,
- * or while Shots or All active shows, are kept and load once when the Timeline shows again.
+ * or while Deliverables or All active shows, are kept and load once when the Timeline shows again.
  */
 export class TimelineRefreshGate {
   private pending = false

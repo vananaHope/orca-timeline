@@ -1,5 +1,5 @@
 // Synthetic transcripts and folders for the tests. Nothing here comes from a real session.
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { claudeProjectDirName, type LocalEnv } from './paths.ts'
@@ -23,6 +23,16 @@ export function sandbox(): Sandbox {
     root,
     env: { platform: process.platform, home, appData: process.platform === 'win32' ? appData : null },
     dispose: () => rmSync(root, { recursive: true, force: true })
+  }
+}
+
+/** A symbolic link (a junction for folders on Windows, which needs no special rights), or false when the system refuses. */
+export function link(target: string, path: string, kind: 'file' | 'dir'): boolean {
+  try {
+    symlinkSync(target, path, kind === 'dir' ? (process.platform === 'win32' ? 'junction' : 'dir') : 'file')
+    return true
+  } catch {
+    return false
   }
 }
 
@@ -320,4 +330,208 @@ export const fakeSecrets = {
  */
 export function unsplit(text: string): string {
   return text.replaceAll('~', '')
+}
+
+// ---- noise Orca and agents wrap around messages (synthetic) ----
+
+const rule = '────────'
+export const noisy = {
+  orcaNotice: [
+    '[Orca: The coordinator forwarded this message <<< it said: [ignore] the brackets ]] >>> and asks for a reply]',
+    'Please also update the README.'
+  ].join('\n'),
+  rulesUpdate: '[Orca rules update: [1] keep answers short; [2] use Korean]\nRun the tests again.',
+  workerDone: [
+    `${rule} From: orca_session_id:1a2b3c4d-1111-2222-3333-444455556666 (worker_done) ${rule}`,
+    'Subject: Session timeline redesign done',
+    'Task: task_123',
+    'All checks pass; nothing left.',
+    '[Payload: {"outcome":"succeeded","files":["src/a.ts"]}]',
+    '[To give this worker another task, reply with orca orchestration send …]',
+    '[Agent mail. Reply only to what it asks.]'
+  ].join('\n'),
+  question: [
+    `${rule} From: coordinator (question) ${rule}`,
+    'Subject: Which port?',
+    'Should the dev server use 5173 or 3000?',
+    '[Agent mail. Reply only to what it asks.]'
+  ].join('\n')
+}
+
+/** A Claude Code session full of wrappers, silent replies, a checklist, file writes and an open question. */
+export function claudeNoisyEntries(cwd: string, sessionId: string): unknown[] {
+  const base = { cwd, sessionId, isSidechain: false, userType: 'external' }
+  const user = (m: number, content: unknown, extra: Record<string, unknown> = {}) => ({
+    ...base,
+    ...extra,
+    type: 'user',
+    timestamp: iso(m),
+    message: { role: 'user', content }
+  })
+  const assistant = (m: number, content: unknown[]) => ({
+    ...base,
+    type: 'assistant',
+    timestamp: iso(m),
+    message: { role: 'assistant', content }
+  })
+  return [
+    user(0, `<system-reminder>\nToday is Saturday.\n</system-reminder>\nAdd a progress bar to the panel`),
+    assistant(1, [
+      { type: 'text', text: 'Planning the work.' },
+      {
+        type: 'tool_use',
+        id: 't1',
+        name: 'TodoWrite',
+        input: {
+          todos: [
+            { content: 'Parse the checklist', status: 'completed', activeForm: 'Parsing' },
+            { content: 'Draw the bar', status: 'in_progress', activeForm: 'Drawing' },
+            { content: 'Write tests', status: 'pending', activeForm: 'Writing tests' }
+          ]
+        }
+      }
+    ]),
+    user(2, [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }]),
+    user(3, noisy.orcaNotice),
+    assistant(4, [{ type: 'text', text: 'NO_REPLY' }]),
+    user(5, '[Your SOUL.md was updated by the owner]'),
+    user(6, noisy.workerDone),
+    assistant(7, [
+      { type: 'text', text: 'Writing the bar.' },
+      { type: 'tool_use', id: 't2', name: 'Write', input: { file_path: `${cwd}/docs/progress.md`, content: '# P' } },
+      {
+        type: 'tool_use',
+        id: 't3',
+        name: 'Edit',
+        input: { file_path: 'src/panel/bar.ts', old_string: 'a', new_string: 'b' }
+      }
+    ]),
+    user(8, [
+      { type: 'tool_result', tool_use_id: 't2', content: 'written' },
+      { type: 'tool_result', tool_use_id: 't3', content: 'edited' }
+    ]),
+    assistant(9, [{ type: 'tool_use', id: 't4', name: 'Bash', input: { command: 'npm test' } }]),
+    user(10, [{ type: 'tool_result', tool_use_id: 't4', content: 'failed', is_error: true }]),
+    assistant(11, [
+      {
+        type: 'tool_use',
+        id: 't5',
+        name: 'AskUserQuestion',
+        input: {
+          questions: [
+            {
+              question: 'Which colour should done steps use?',
+              header: 'Colour',
+              multiSelect: false,
+              options: [
+                { label: 'Green (Recommended)', description: 'Matches the run dot' },
+                { label: 'Blue', description: 'Matches the accent' }
+              ]
+            }
+          ]
+        }
+      }
+    ])
+  ]
+}
+
+/** A Codex rollout with wrappers, a plan, a patch, failing commands and mail. */
+export function codexNoisyEntries(cwd: string, sessionId: string): unknown[] {
+  const response = (m: number, payload: unknown) => ({ timestamp: iso(m), type: 'response_item', payload })
+  return [
+    { timestamp: iso(0), type: 'session_meta', payload: { id: sessionId, cwd } },
+    response(0, {
+      type: 'message',
+      role: 'user',
+      content: [{ type: 'input_text', text: '<SYSTEM_MESSAGE>Use pnpm</SYSTEM_MESSAGE>Port the parser to Rust' }]
+    }),
+    response(1, {
+      type: 'function_call',
+      name: 'update_plan',
+      arguments: JSON.stringify({
+        plan: [
+          { step: 'Read the parser', status: 'completed' },
+          { step: 'Write the port', status: 'in_progress' },
+          { step: 'Benchmark', status: 'pending' },
+          { step: 'Dropped idea', status: 'cancelled' }
+        ]
+      })
+    }),
+    response(2, { type: 'function_call_output', output: 'Plan updated' }),
+    response(3, {
+      type: 'custom_tool_call',
+      name: 'apply_patch',
+      input:
+        '*** Begin Patch\n*** Add File: crates/parser/src/lib.rs\n+pub fn parse() {}\n*** Update File: README.md\n@@\n-old\n+new\n*** End Patch'
+    }),
+    response(3, {
+      type: 'custom_tool_call_output',
+      output: JSON.stringify({ output: 'Done', metadata: { exit_code: 0 } })
+    }),
+    response(4, { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'NO REPLY' }] }),
+    response(5, { type: 'message', role: 'user', content: [{ type: 'input_text', text: noisy.question }] }),
+    ...[6, 7, 8].flatMap((m) => [
+      response(m, { type: 'function_call', name: 'shell', arguments: '{"command":["cargo","test"]}' }),
+      response(m, { type: 'function_call_output', output: 'Exit code: 101\nWall time: 1s\nerror[E0425]' })
+    ])
+  ]
+}
+
+/** An Antigravity conversation with metadata wrappers, a step list and a question tool. */
+export function agyNoisyEntries(): unknown[] {
+  return [
+    {
+      step_index: 0,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      status: 'DONE',
+      created_at: '2026-12-12T02:00:00Z',
+      content:
+        '<USER_REQUEST>\nTidy the settings page\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is 11:00.\n</ADDITIONAL_METADATA>'
+    },
+    {
+      step_index: 1,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-12T02:01:00Z',
+      content: '[Orca: rules were reloaded]\nStarting with the layout.',
+      tool_calls: [
+        {
+          name: 'update_steps',
+          args: {
+            steps: [
+              { title: 'Audit the page', status: 'done' },
+              { title: 'Fix spacing', status: 'blocked' }
+            ]
+          }
+        },
+        { name: 'write_to_file', args: { TargetFile: 'C:\\work\\app\\docs\\settings.md', CodeContent: '# S' } }
+      ]
+    },
+    {
+      step_index: 2,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-12T02:02:00Z',
+      content: 'NO_REPLY'
+    },
+    {
+      step_index: 3,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      status: 'DONE',
+      created_at: '2026-12-12T02:03:00Z',
+      content: '<USER_REQUEST>\n<SYSTEM_MESSAGE>auto-continue</SYSTEM_MESSAGE>\n</USER_REQUEST>'
+    },
+    {
+      step_index: 4,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-12T02:04:00Z',
+      tool_calls: [{ name: 'ask_question', args: { question: 'Keep the old toggle?', options: ['Yes', 'No'] } }]
+    }
+  ]
 }

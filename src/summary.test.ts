@@ -9,7 +9,6 @@ import {
   buildPrompt,
   CARD_BUDGET_BYTES,
   MAX_CARD_LINKS,
-  MAX_CARD_REFERENCES,
   MAX_CARD_URL_CHARS,
   newPromptsSince,
   parseSummaryOutput,
@@ -221,7 +220,12 @@ function parsed(promptCount: number): ParsedTranscript {
     updatedAt: 1,
     truncated: false,
     bytes: 0,
-    tailStart: 0
+    tailStart: 0,
+    progress: null,
+    files: [],
+    openQuestion: null,
+    failureStreak: 0,
+    activeMs: 0
   }
 }
 
@@ -337,7 +341,9 @@ test('engine: disabled or failing Haiku still shows the rule-based card with a n
   assert.equal(calls, 0)
   assert.equal(off.engine, 'rules')
   assert.match(off.notice ?? '', /off/)
-  assert.equal(off.references.length, 1)
+  assert.equal('references' in off, false, 'no PR or issue badges on the card')
+  assert.equal(off.links.length, 1)
+  assert.equal(off.stats.turnCount, 2, 'counts show with the summary off')
 
   await engine.card(source, SETTINGS)
   const failed = await engine.wait('codex:x')
@@ -374,12 +380,13 @@ test('card: every part is capped and the whole card stays under its byte budget'
           timestamp: i
         }))
       ],
-      references: Array.from({ length: 500 }, (_, i) => ({
-        kind: 'pr' as const,
-        number: i,
-        url: `https://github.com/o/r/pull/${i}${'z'.repeat(1900)}`,
-        repo: escaped
-      }))
+      progress: {
+        steps: Array.from({ length: 60 }, (_, i) => ({ text: `${escaped}${i}`, status: 'pending' as const })),
+        done: 0,
+        total: 60,
+        percent: 0,
+        updatedAt: 1
+      }
     }
   }
   const cached: CachedSummary = {
@@ -394,7 +401,11 @@ test('card: every part is capped and the whole card stays under its byte budget'
   const card = buildCard(source, cached, { pending: false, notice: huge })
   assert.ok(jsonBytes(card) <= CARD_BUDGET_BYTES, `card is ${jsonBytes(card)} bytes`)
   assert.ok(card.title.length <= 300 && (card.goal ?? '').length <= 400 && (card.notice ?? '').length <= 600)
-  assert.ok(card.links.length <= MAX_CARD_LINKS && card.references.length <= MAX_CARD_REFERENCES)
+  assert.ok(card.links.length <= MAX_CARD_LINKS)
+  assert.ok(
+    (card.progress?.steps ?? []).every((s) => s.text.length <= 200),
+    'each step is capped'
+  )
   assert.ok(
     card.links.every((l) => l.url.length <= MAX_CARD_URL_CHARS && l.label.length <= 200),
     'a URL too long is dropped, not cut'

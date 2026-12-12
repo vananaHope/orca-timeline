@@ -57,7 +57,17 @@ const ICONS: Record<string, string> = {
   fit: 'M3 9V3h6M21 9V3h-6M3 15v6h6M21 15v6h-6',
   actual: 'M4 4h16v16H4zM9 9h6v6H9z',
   terminal: 'M4 17l6-6l-6-6M12 19h8',
-  close: 'M18 6L6 18M6 6l12 12'
+  close: 'M18 6L6 18M6 6l12 12',
+  back: 'M19 12H5M12 19l-7-7l7-7',
+  settings:
+    'M12 9a3 3 0 1 0 0 6a3 3 0 1 0 0-6M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3a1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5a1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8a1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1a1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5a1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1',
+  copy: 'M9 9h11v11H9zM5 15H4V4h11v1',
+  file: 'M14 3H6v18h12V7zM14 3v4h4M9 13h6M9 17h6',
+  commit: 'M12 9a3 3 0 1 0 0 6a3 3 0 1 0 0-6M3 12h6M15 12h6',
+  question: 'M12 2a10 10 0 1 0 0 20a10 10 0 1 0 0-20M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3M12 17h.01',
+  alert: 'M12 3l10 18H2zM12 10v4M12 18h.01',
+  open: 'M14 3h7v7M21 3l-9 9M19 14v7H3V5h7',
+  steps: 'M9 6h11M9 12h11M9 18h11M4 6l1 1l2-2M4 12l1 1l2-2M4 18h2'
 }
 
 export function icon(name: keyof typeof ICONS | string, size = 14): SVGSVGElement {
@@ -90,6 +100,37 @@ export function addStyle(css: string): void {
   const style = document.createElement('style')
   style.textContent = css
   document.head.append(style)
+}
+
+/**
+ * Puts text on the clipboard: the Clipboard API when the frame may use it, else a hidden text area
+ * and `copy`. Call it from a click or key press. Resolves false when neither works.
+ */
+export async function copyText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    // blocked in this frame: fall back below
+  }
+  const area = document.createElement('textarea')
+  area.value = text
+  area.setAttribute('readonly', '')
+  area.style.cssText = 'position:fixed;top:-1000px;left:-1000px;opacity:0'
+  const active = document.activeElement as HTMLElement | null
+  document.body.append(area)
+  area.select()
+  let ok = false
+  try {
+    ok = document.execCommand('copy')
+  } catch {
+    ok = false
+  }
+  area.remove()
+  active?.focus?.({ preventScroll: true })
+  return ok
 }
 
 /** Opens an http(s) link through Orca after a press; Orca asks the person for new hosts. */

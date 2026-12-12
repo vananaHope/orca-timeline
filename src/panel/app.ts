@@ -1,7 +1,21 @@
 // The Timeline panel: state, data loading and drawing. Plain DOM; the worker does all file work.
-import type { ActiveWorkspace, AgentKind, InfoCard, SessionInfo, Shot, TimelineData, WorkspaceRef } from '../protocol'
-import { h, icon, openExternal } from '../ui/dom'
-import { ago, clock, stamp } from '../ui/format'
+import type {
+  ActiveWorkspace,
+  AgentKind,
+  AttentionItem,
+  CommitRef,
+  Deliverables,
+  FileDeliverable,
+  InfoCard,
+  LinkRef,
+  SessionInfo,
+  Shot,
+  TimelineData,
+  Turn,
+  WorkspaceRef
+} from '../protocol'
+import { copyText, h, icon, openExternal } from '../ui/dom'
+import { ago, clock, duration, stamp } from '../ui/format'
 import { fillThumb, loadImage } from '../ui/images'
 import { createSlider, type Slider } from '../ui/slider'
 import {
@@ -13,19 +27,40 @@ import {
   type PanelView
 } from './refresh'
 import { ClampRefresh, watchClamps } from './clamp'
-import { ANCHOR_ATTR, captureAnchor, isSelecting, restoreAnchor } from './scroll'
+import { ANCHOR_ATTR, captureAnchor, isSelecting, restoreAnchor, type ScrollAnchor } from './scroll'
 import {
   agentName,
   buildTimeline,
+  filterCount,
   joinOlderPage,
   refreshTimeline,
+  TIMELINE_FILTERS,
   toggleFold,
   ZOOM_LEVELS,
+  type TimelineFilter,
   type TimelineItem
 } from './timeline'
+import {
+  agentStrip,
+  cardMarkdown,
+  optionLabel,
+  progressLabel,
+  progressSegments,
+  screenshotRule,
+  SheetStack,
+  statsLine
+} from './view'
+
+type Tab = 'timeline' | 'deliverables'
+type DeliverableFilter = 'all' | 'shots' | 'files' | 'commits' | 'links'
+type Sheet =
+  | { kind: 'turn'; turn: Turn }
+  | { kind: 'attention'; which: AttentionItem['kind'] }
+  | { kind: 'progress' }
+  | { kind: 'settings' }
 
 type State = {
-  tab: 'timeline' | 'shots'
+  tab: Tab
   view: 'session' | 'active'
   workspace: WorkspaceRef | null
   sessions: SessionInfo[]
@@ -35,6 +70,7 @@ type State = {
   menuOpen: boolean
   timeline: TimelineData | null
   card: InfoCard | null
+  deliverables: { key: string; value: Deliverables } | null
   shots: Shot[]
   shotsFolder: string | null
   /** Cursor for the next page of shots, or null when all are loaded. */
@@ -43,10 +79,14 @@ type State = {
   loadingOlder: boolean
   active: ActiveWorkspace[]
   zoom: number
+  filter: TimelineFilter
+  deliverableFilter: DeliverableFilter
+  linksOpen: boolean
   expanded: Set<string>
   openTurns: Set<string>
   before: Shot | null
   after: Shot | null
+  settings: Record<string, unknown> | null
   loading: boolean
   error: string | null
   toast: string | null
@@ -62,6 +102,7 @@ const state: State = {
   menuOpen: false,
   timeline: null,
   card: null,
+  deliverables: null,
   shots: [],
   shotsFolder: null,
   shotsNext: null,
@@ -69,25 +110,36 @@ const state: State = {
   loadingOlder: false,
   active: [],
   zoom: 1,
+  filter: 'all',
+  deliverableFilter: 'all',
+  linksOpen: false,
   expanded: new Set(),
   openTurns: new Set(),
   before: null,
   after: null,
+  settings: null,
   loading: true,
   error: null,
   toast: null
 }
 
-// The scroll box stays in the page across redraws: taking it out would reset its scroll position.
+// The scroll boxes stay in the page across redraws: taking them out would reset their scroll position.
 const head = h('div', { class: 'chrome' })
 const body = h('div', { class: 'body' })
 const foot = h('div', { class: 'chrome' })
-const app = h('div', { id: 'app' }, head, body, foot)
+const sheetHead = h('div', { class: 'sheet-head' })
+const sheetBody = h('div', { class: 'sheet-body' })
+const sheetHost = h('div', { class: 'sheet', role: 'dialog', 'aria-modal': 'true', hidden: true }, sheetHead, sheetBody)
+const app = h('div', { id: 'app' }, head, body, foot, sheetHost)
 /** The attribute naming a control across redraws, to give its focus back. */
 const FOCUS_ATTR = 'data-focus'
 /** The timeline item the person just pressed: the next redraw keeps it where it was on screen. */
 let pinKey: string | null = null
+/** After the last sheet closes: the reading position the panel had when the first one opened. */
+let restoreAt: ScrollAnchor | null = null
 let toastTimer: ReturnType<typeof setTimeout> | undefined
+const sheets = new SheetStack<Sheet, ScrollAnchor>()
+let shownSheet: Sheet | null = null
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -103,6 +155,10 @@ function toast(text: string) {
   render()
 }
 
+async function copy(text: string, what: string) {
+  toast((await copyText(text)) ? `Copied ${what}` : `Could not copy ${what}`)
+}
+
 function badge(agent: AgentKind) {
   const short = agent === 'claude' ? 'CC' : agent === 'codex' ? 'CX' : 'AG'
   return h('span', { class: `badge ${agent}`, title: agentName(agent) }, short)
@@ -112,6 +168,10 @@ function runDot(session: { running: boolean; state: string | null }) {
   const cls = session.running ? (session.state ?? 'working') : 'idle'
   const label = session.running ? `Running (${session.state ?? 'working'})` : 'Not running'
   return h('span', { class: `run-dot ${cls}`, title: label, 'aria-label': label })
+}
+
+function count(n: number | null) {
+  return n ? h('span', { class: 'count' }, n > 999 ? '999+' : String(n)) : null
 }
 
 // ---------- loading ----------
@@ -125,6 +185,7 @@ function panelView(): PanelView {
 /** Loads the session when the Timeline shows; otherwise keeps the change for when it does. */
 function refreshSession(): void {
   if (gate.request(panelView())) void loadSession()
+  else if (state.view === 'session' && state.tab === 'deliverables') void loadDeliverables()
 }
 
 /** The tab or visibility changed: load what was kept while the Timeline was out of sight. */
@@ -190,6 +251,22 @@ async function loadSession(forceSummary = false) {
   else if (state.card?.key !== key) state.card = null
   if (loaded.cardError && timeline) toast(`Could not load the summary: ${message(loaded.cardError)}`)
   render()
+  void loadDeliverables()
+}
+
+let deliverablesSeq = 0
+async function loadDeliverables() {
+  const key = state.selectedKey
+  const seq = ++deliverablesSeq
+  if (!key) return
+  try {
+    const value = await orca.plugin.request('session.deliverables', { key })
+    if (seq !== deliverablesSeq || state.selectedKey !== key) return
+    state.deliverables = { key, value }
+    render()
+  } catch (error) {
+    if (state.tab === 'deliverables') toast(`Could not load the deliverables: ${message(error)}`)
+  }
 }
 
 async function loadOlderTurns() {
@@ -252,6 +329,28 @@ async function loadActive() {
   }
 }
 
+async function loadSettings() {
+  try {
+    state.settings = (await orca.settings.get()) as Record<string, unknown>
+  } catch (error) {
+    state.settings = {}
+    toast(`Could not read the settings: ${message(error)}`)
+  }
+  render()
+}
+
+async function saveSetting(key: string, value: string | number | boolean) {
+  try {
+    await orca.settings.set(key, value)
+    state.settings = { ...(state.settings ?? {}), [key]: value }
+    toast('Setting saved')
+    if (key === 'screenshotsDir') void loadShots()
+    else void loadSession()
+  } catch (error) {
+    toast(`Could not save the setting: ${message(error)}`)
+  }
+}
+
 // ---------- actions ----------
 
 function selectSession(key: string) {
@@ -262,9 +361,22 @@ function selectSession(key: string) {
   state.openTurns.clear()
   state.timeline = null
   state.card = null
+  state.deliverables = null
+  state.linksOpen = false
   render()
   refreshSession()
   void loadShots()
+}
+
+function showTab(tab: Tab) {
+  state.tab = tab
+  state.view = 'session'
+  render()
+  viewChanged()
+  if (tab === 'deliverables') {
+    void loadDeliverables()
+    void loadShots()
+  }
 }
 
 function toggleShot(shot: Shot) {
@@ -291,6 +403,16 @@ async function openLarge() {
   }
 }
 
+async function openFile(file: FileDeliverable) {
+  const key = state.selectedKey
+  if (!key) return
+  try {
+    await orca.plugin.request('file.open', { key, path: file.path })
+  } catch (error) {
+    toast(`Could not open ${file.name}: ${message(error)}`)
+  }
+}
+
 async function jump(workspaceId: string, terminalId: string | null) {
   try {
     await orca.plugin.request('active.jump', { workspaceId, terminalId })
@@ -305,87 +427,51 @@ function redrawAt(key: string) {
   render()
 }
 
-// ---------- drawing ----------
+/** Opens a drill-down sheet over the panel; the panel keeps its scroll position underneath. */
+function openSheet(sheet: Sheet, opener: string | null) {
+  sheets.open(sheet, captureAnchor(body), opener)
+  if (sheet.kind === 'settings' && !state.settings) void loadSettings()
+  render()
+  sheetHead.querySelector<HTMLElement>('button')?.focus({ preventScroll: true })
+}
 
-function topBar() {
-  const activeCount = state.active.reduce((n, w) => n + w.agents.length, 0)
+/** `← Back` closes one sheet, `×` all; the panel scrolls back to where it was, and its opener gets the focus. */
+function closeSheet(all: boolean) {
+  const entry = all ? sheets.close() : sheets.back()
+  if (entry) restoreAt = entry.position
+  render()
+  if (!entry?.opener) return
+  const opener = [...app.querySelectorAll<HTMLElement>(`[${FOCUS_ATTR}]`)].find(
+    (el) => el.getAttribute(FOCUS_ATTR) === entry.opener
+  )
+  opener?.focus({ preventScroll: true })
+}
+
+// ---------- drawing: header ----------
+
+function zoomButtons() {
   const zoom = state.zoom
+  const set = (next: number) => {
+    state.zoom = next
+    render()
+  }
   return h(
     'div',
-    { class: 'top' },
+    { class: 'zoom', role: 'group', 'aria-label': 'Timeline zoom' },
     h(
-      'div',
-      { class: 'tabs', role: 'tablist' },
-      (['timeline', 'shots'] as const).map((tab) =>
-        h(
-          'button',
-          {
-            class: `tab ${state.tab === tab && state.view === 'session' ? 'on' : ''}`,
-            role: 'tab',
-            'aria-selected': String(state.tab === tab),
-            on: {
-              click: () => {
-                state.tab = tab
-                state.view = 'session'
-                render()
-                viewChanged()
-              }
-            }
-          },
-          tab === 'timeline' ? 'Timeline' : `Shots${state.shotsTotal ? ` ${state.shotsTotal}` : ''}`
-        )
-      )
+      'button',
+      { class: 'iconbtn', title: 'Zoom out', disabled: zoom <= 0, on: { click: () => set(Math.max(0, zoom - 1)) } },
+      icon('minus')
     ),
     h(
       'button',
       {
-        class: `pill ${state.view === 'active' ? 'on' : ''}`,
-        title: 'Agents running in every workspace',
-        on: {
-          click: () => {
-            state.view = state.view === 'active' ? 'session' : 'active'
-            render()
-            if (state.view === 'active') void loadActive()
-            else viewChanged()
-          }
-        }
+        class: 'iconbtn',
+        title: 'Zoom in',
+        disabled: zoom >= ZOOM_LEVELS.length - 1,
+        on: { click: () => set(Math.min(ZOOM_LEVELS.length - 1, zoom + 1)) }
       },
-      `All active (${activeCount})`
-    ),
-    h('span', { class: 'spacer' }),
-    h(
-      'div',
-      { class: 'zoom', role: 'group', 'aria-label': 'Timeline zoom' },
-      h(
-        'button',
-        {
-          class: 'iconbtn',
-          title: 'Zoom out',
-          disabled: zoom <= 0,
-          on: {
-            click: () => {
-              state.zoom = Math.max(0, zoom - 1)
-              render()
-            }
-          }
-        },
-        icon('minus')
-      ),
-      h(
-        'button',
-        {
-          class: 'iconbtn',
-          title: 'Zoom in',
-          disabled: zoom >= ZOOM_LEVELS.length - 1,
-          on: {
-            click: () => {
-              state.zoom = Math.min(ZOOM_LEVELS.length - 1, zoom + 1)
-              render()
-            }
-          }
-        },
-        icon('plus')
-      )
+      icon('plus')
     )
   )
 }
@@ -446,9 +532,169 @@ function sessionPicker() {
   return row
 }
 
+function topBar() {
+  return h(
+    'div',
+    { class: 'top' },
+    sessionPicker(),
+    h(
+      'button',
+      {
+        class: 'iconbtn',
+        title: 'Settings and screenshot rule',
+        [FOCUS_ATTR]: 'open:settings',
+        on: { click: () => openSheet({ kind: 'settings' }, 'open:settings') }
+      },
+      icon('settings', 15)
+    ),
+    zoomButtons()
+  )
+}
+
+/** One line: agents working and waiting in every workspace; a press shows All active. */
+function stripRow() {
+  const strip = agentStrip(state.active, state.workspace)
+  const cls = strip.waiting ? 'waiting' : strip.working ? 'working' : 'idle'
+  return h(
+    'button',
+    {
+      class: `strip ${state.view === 'active' ? 'on' : ''}`,
+      title: state.view === 'active' ? 'Back to the session' : 'Show every running agent',
+      on: {
+        click: () => {
+          state.view = state.view === 'active' ? 'session' : 'active'
+          render()
+          if (state.view === 'active') void loadActive()
+          else viewChanged()
+        }
+      }
+    },
+    h('span', { class: `live ${cls}` }),
+    h('span', { class: 'txt' }, strip.text),
+    strip.where ? h('span', { class: 'where' }, `· ${strip.where}`) : null,
+    icon('next', 12)
+  )
+}
+
+function deliverableTotal(): number {
+  const d = state.deliverables?.key === state.selectedKey ? state.deliverables.value : null
+  if (!d) {
+    const stats = state.timeline?.stats
+    return stats ? stats.fileCount + stats.commitCount + state.shotsTotal + (state.card?.links.length ?? 0) : 0
+  }
+  return d.files.length + d.commits.length + d.links.length + state.shotsTotal
+}
+
+function tabsRow() {
+  const activeCount = state.active.reduce((n, w) => n + w.agents.length, 0)
+  const tab = (id: Tab, label: string, n: number | null) =>
+    h(
+      'button',
+      {
+        class: `tab ${state.tab === id && state.view === 'session' ? 'on' : ''}`,
+        role: 'tab',
+        'aria-selected': String(state.tab === id && state.view === 'session'),
+        on: { click: () => showTab(id) }
+      },
+      label,
+      count(n)
+    )
+  return h(
+    'div',
+    { class: 'tabs', role: 'tablist' },
+    tab('timeline', 'Timeline', state.timeline?.totalTurns ?? null),
+    tab('deliverables', 'Deliverables', deliverableTotal()),
+    h(
+      'button',
+      {
+        class: `tab ${state.view === 'active' ? 'on' : ''}`,
+        role: 'tab',
+        'aria-selected': String(state.view === 'active'),
+        on: {
+          click: () => {
+            state.view = 'active'
+            render()
+            void loadActive()
+          }
+        }
+      },
+      'All active',
+      count(activeCount)
+    )
+  )
+}
+
+/** Questions (blue) and Stuck (red), pinned under the tabs while the selected session has them. */
+function attentionRow() {
+  if (state.view !== 'session') return null
+  const items = state.timeline?.attention ?? []
+  const questions = items.filter((i) => i.kind === 'question')
+  const stuck = items.filter((i) => i.kind === 'stuck')
+  if (!questions.length && !stuck.length) return null
+  const now = Date.now()
+  const pill = (which: AttentionItem['kind'], list: AttentionItem[]) => {
+    const since = Math.min(...list.map((i) => i.since))
+    const label =
+      which === 'question'
+        ? `Questions (${list.length} waiting)`
+        : `Stuck${list.length > 1 ? ` (${list.length})` : ''} · ${duration(now - since)}`
+    const key = `open:${which}`
+    return h(
+      'button',
+      {
+        class: `attn ${which}`,
+        title: which === 'question' ? 'What the agent asks you' : 'Why the agent seems stuck',
+        [FOCUS_ATTR]: key,
+        on: { click: () => openSheet({ kind: 'attention', which }, key) }
+      },
+      icon(which === 'question' ? 'question' : 'alert', 13),
+      h('span', { class: 'txt' }, label),
+      h('span', { class: 'first' }, list[0]!.title),
+      icon('next', 12)
+    )
+  }
+  return h(
+    'div',
+    { class: 'attn-row' },
+    questions.length ? pill('question', questions) : null,
+    stuck.length ? pill('stuck', stuck) : null
+  )
+}
+
+// ---------- drawing: Info Card ----------
+
+function progressBar(progress: NonNullable<InfoCard['progress']>, compact = false) {
+  const segments = progressSegments(progress)
+  return h(
+    'div',
+    { class: `progress ${compact ? 'compact' : ''}` },
+    h(
+      'div',
+      {
+        class: 'bar',
+        role: 'progressbar',
+        'aria-valuemin': '0',
+        'aria-valuemax': String(progress.total),
+        'aria-valuenow': String(progress.done),
+        'aria-label': progressLabel(progress)
+      },
+      segments.map((s) =>
+        h('span', {
+          class: `seg ${s.status}`,
+          style: `flex: ${s.count}`,
+          title: `${s.count} ${s.status.replace('_', ' ')}`
+        })
+      )
+    ),
+    h('span', { class: 'plabel' }, `${progressLabel(progress)} · ${progress.percent}%`)
+  )
+}
+
 function infoCard() {
   const card = state.card
   if (!card) return null
+  const stats = state.timeline?.stats ?? card.stats
+  const progress = state.timeline?.progress ?? card.progress
   const refresh = h(
     'button',
     {
@@ -465,17 +711,27 @@ function infoCard() {
     },
     icon('refresh')
   )
+  const copyButton = h(
+    'button',
+    {
+      class: 'btn small',
+      title: 'Copy the summary, counts, checklist and links as Markdown',
+      on: { click: () => void copy(cardMarkdown(card, stats, progress), 'the card as Markdown') }
+    },
+    icon('copy', 12),
+    'Copy'
+  )
   const goal = card.goal ?? card.title
   const now = Date.now()
+  const links = card.links
   return h(
     'section',
     { class: 'card', 'aria-label': 'Info card' },
     h(
       'div',
       { class: 'card-head' },
-      h('span', { class: 'card-icon' }, icon('target', 16)),
-      h('div', { class: 'goal' }, h('span', { class: 'label' }, card.goal ? 'Goal' : 'Session'), goal),
-      refresh
+      h('span', { class: 'card-icon' }, icon('target', 15)),
+      h('div', { class: 'goal' }, h('span', { class: 'label' }, card.goal ? 'Goal' : 'Session'), goal)
     ),
     card.status
       ? h(
@@ -498,48 +754,62 @@ function infoCard() {
           )
         )
       : null,
-    card.references.length
+    stats ? h('div', { class: 'stats' }, statsLine(stats)) : null,
+    progress
       ? h(
-          'div',
-          { class: 'refs' },
-          card.references.map((ref) =>
-            h(
-              'button',
-              {
-                class: `ref ${ref.kind}`,
-                title: ref.url ?? `${ref.kind === 'pr' ? 'Pull request' : 'Issue'} #${ref.number}`,
-                disabled: !ref.url,
-                on: { click: () => ref.url && void openExternal(ref.url) }
-              },
-              icon(ref.kind === 'pr' ? 'pr' : 'issue', 12),
-              `${ref.kind === 'pr' ? 'PR' : 'Issue'} #${ref.number}`
-            )
-          )
+          'button',
+          {
+            class: 'progress-btn',
+            title: 'Show the checklist',
+            [FOCUS_ATTR]: 'open:progress',
+            on: { click: () => openSheet({ kind: 'progress' }, 'open:progress') }
+          },
+          progressBar(progress)
         )
       : null,
-    card.links.length
+    links.length
       ? h(
           'div',
-          { class: 'links' },
-          card.links
-            .slice(0, 12)
-            .map((link) =>
-              h(
-                'button',
-                { class: 'link', title: link.url, on: { click: () => void openExternal(link.url) } },
-                icon('link', 12),
-                h('span', { class: 't' }, link.label),
-                h('time', null, stamp(link.timestamp, now))
+          { class: 'links', [ANCHOR_ATTR]: 'card:links' },
+          h(
+            'button',
+            {
+              type: 'button',
+              class: 'links-toggle',
+              'aria-expanded': String(state.linksOpen),
+              [FOCUS_ATTR]: 'card:links',
+              on: {
+                click: () => {
+                  state.linksOpen = !state.linksOpen
+                  redrawAt('card:links')
+                }
+              }
+            },
+            icon('link', 12),
+            `Links (${links.length})`,
+            h('span', { class: `caret ${state.linksOpen ? 'open' : ''}` }, '▸')
+          ),
+          state.linksOpen
+            ? links.map((link) =>
+                h(
+                  'button',
+                  { class: 'link', title: link.url, on: { click: () => void openExternal(link.url) } },
+                  h('span', { class: 't' }, link.label),
+                  h('time', null, stamp(link.timestamp, now))
+                )
               )
-            )
+            : null
         )
       : null,
-    card.notice ? h('div', { class: 'notice' }, card.notice) : null
+    card.notice ? h('div', { class: 'notice' }, card.notice) : null,
+    h('div', { class: 'card-actions' }, refresh, copyButton)
   )
 }
 
+// ---------- drawing: timeline ----------
+
 function wave() {
-  const svg = icon('minus', 22)
+  const svg = icon('minus', 18)
   svg.querySelector('path')?.setAttribute('d', 'M1 12c2.5-4 4.5-4 7 0s4.5 4 7 0s4.5-4 7 0')
   return svg
 }
@@ -559,17 +829,70 @@ function shotCard(shot: Shot, thumbWidth: number) {
     h(
       'div',
       { class: 'shot-meta' },
-      h(
-        'div',
-        { class: 'shot-title' },
-        icon('image', 12),
-        ' ',
-        shot.title,
-        tag ? h('span', { class: 'sel-tag' }, tag) : null
-      ),
-      h('time', null, clock(shot.at)),
-      h('span', { class: 'src' }, shot.source === 'folder' ? 'folder' : 'detected'),
+      h('div', { class: 'shot-title' }, shot.title, tag ? h('span', { class: 'sel-tag' }, tag) : null),
+      h('span', { class: 'src' }, shot.source === 'folder' ? 'folder shot' : 'detected shot'),
       shot.note ? h('div', { class: 'shot-note' }, shot.note) : null
+    )
+  )
+}
+
+function baseName(path: string): string {
+  return path.split(/[\\/]/).filter(Boolean).pop() ?? path
+}
+
+/** A short line under a turn: who, the first tools, how many files it wrote. */
+function turnMeta(t: Turn, open: boolean, setOpen: (next: boolean) => void, key: string) {
+  const who = t.role === 'user' ? 'You' : agentName(t.agent)
+  const parts: (Node | string | null)[] = [h('span', { class: 'who' }, who)]
+  if (state.zoom > 0 && t.tools.length && !open) {
+    const shown = t.tools.slice(0, 2)
+    parts.push(h('span', { class: 'sep' }, '·'), h('span', { class: 'tl-tools' }, shown.join(', ')))
+    const hidden = t.tools.length - shown.length
+    if (hidden > 0) {
+      parts.push(
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'more-tools',
+            title: 'Show every tool',
+            on: { click: () => setOpen(true) }
+          },
+          `+${hidden}`
+        )
+      )
+    }
+  }
+  if (t.files?.length) {
+    parts.push(h('span', { class: 'sep' }, '·'), `${t.files.length} file${t.files.length > 1 ? 's' : ''}`)
+  }
+  if (t.state) parts.push(h('span', { class: 'flag' }, t.state))
+  return h(
+    'div',
+    { class: 'meta' },
+    parts,
+    h(
+      'button',
+      {
+        type: 'button',
+        class: 'turn-toggle',
+        tabIndex: -1,
+        title: open ? 'Fold this turn' : 'Read the whole turn',
+        on: { click: () => setOpen(!open) }
+      },
+      open ? 'Less' : 'More',
+      icon('chevron', 11)
+    ),
+    h(
+      'button',
+      {
+        type: 'button',
+        class: 'details',
+        title: 'Open this turn in a sheet',
+        [FOCUS_ATTR]: `sheet:${key}`,
+        on: { click: () => openSheet({ kind: 'turn', turn: t }, `sheet:${key}`) }
+      },
+      icon('expand', 11)
     )
   )
 }
@@ -578,127 +901,150 @@ function timelineItem(item: TimelineItem) {
   const level = ZOOM_LEVELS[state.zoom]!
   switch (item.kind) {
     case 'now':
-      return h('li', { class: 'now', [ANCHOR_ATTR]: 'now' }, h('span', { class: 'dot' }), 'Now')
+      return h(
+        'li',
+        { class: 'row now', [ANCHOR_ATTR]: 'now' },
+        h('span', { class: 't' }, clock(item.at)),
+        h('span', { class: 'dot' }),
+        h('span', { class: 'c' }, 'Now')
+      )
     case 'date':
       return h('li', { class: 'date' }, item.label)
     case 'gap':
-      return h('li', { class: 'gap', title: 'No activity' }, wave(), item.label)
+      return h(
+        'li',
+        { class: 'row gap', title: 'No activity' },
+        h('span', { class: 't' }, wave()),
+        h('span', null),
+        h('span', { class: 'c' }, item.label)
+      )
     case 'fold': {
       const key = `fold:${item.id}`
       return h(
         'li',
-        { class: 'fold-row', [ANCHOR_ATTR]: key },
+        { class: 'row fold-row', [ANCHOR_ATTR]: key },
+        h('span', { class: 't' }),
+        h('span', { class: 'dot small' }),
         h(
-          'button',
-          {
-            type: 'button',
-            class: `fold ${item.open ? 'open' : ''}`,
-            title: item.open ? 'Fold these turns again' : 'Show the folded turns',
-            'aria-expanded': String(item.open),
-            [FOCUS_ATTR]: key,
-            on: {
-              click: () => {
-                toggleFold(state.expanded, item)
-                redrawAt(key)
+          'div',
+          { class: 'c' },
+          h(
+            'button',
+            {
+              type: 'button',
+              class: `fold ${item.open ? 'open' : ''}`,
+              title: item.open ? 'Fold these turns again' : 'Show the folded turns',
+              'aria-expanded': String(item.open),
+              [FOCUS_ATTR]: key,
+              on: {
+                click: () => {
+                  toggleFold(state.expanded, item)
+                  redrawAt(key)
+                }
               }
-            }
-          },
-          item.open ? `Hide ${item.count}` : `+${item.count}`
+            },
+            item.open ? `Hide ${item.count}` : `+${item.count} ${item.role === 'user' ? 'prompts' : 'messages'}`
+          )
         )
       )
     }
     case 'shot':
       return h(
         'li',
-        { class: 'shot', [ANCHOR_ATTR]: `shot:${item.shot.id}` },
+        { class: 'row shot', [ANCHOR_ATTR]: `shot:${item.shot.id}` },
+        h('time', { class: 't' }, clock(item.shot.at)),
         h('span', { class: 'dot' }),
-        shotCard(item.shot, level.thumb)
+        h('div', { class: 'c' }, shotCard(item.shot, level.thumb))
       )
-    case 'turn': {
-      const t = item.turn
-      const key = `turn:${t.id}`
-      const who = t.role === 'user' ? 'You' : agentName(t.agent)
-      const open = state.openTurns.has(t.id)
-      const setOpen = (next: boolean) => {
-        if (next) state.openTurns.add(t.id)
-        else state.openTurns.delete(t.id)
-        redrawAt(key)
-      }
-      // Only a shortened text opens; a drag that selects text to copy toggles nothing.
-      const toggle = () => {
-        if (isSelecting(window.getSelection())) return
-        if (open || isClamped(text)) setOpen(!open)
-      }
-      const text = h(
-        'div',
-        {
-          class: `turn-text ${open ? 'open' : ''}`,
-          style: open ? '' : `-webkit-line-clamp: ${level.lines}`,
-          tabIndex: 0,
-          'aria-expanded': String(open),
-          [FOCUS_ATTR]: key,
-          on: {
-            click: toggle,
-            keydown: (event: KeyboardEvent) => {
-              if (event.key !== 'Enter' && event.key !== ' ') return
-              event.preventDefault()
-              toggle()
-            }
-          }
-        },
-        t.text || (t.tools.length ? 'Working…' : '')
-      )
-      const hidden = open ? 0 : t.tools.length - 5
-      const tools = t.tools.length
-        ? h(
-            'div',
-            { class: 'tools' },
-            (open ? t.tools : t.tools.slice(0, 5)).map((name) => h('span', { class: 'chip' }, name)),
-            hidden > 0
-              ? h(
-                  'button',
-                  {
-                    type: 'button',
-                    class: 'chip more-tools',
-                    title: 'Show every tool',
-                    on: { click: () => setOpen(true) }
-                  },
-                  `+${hidden}`
-                )
-              : null
-          )
-        : null
-      return h(
-        'li',
-        {
-          class: `turn ${t.role} ${t.role === 'assistant' ? t.agent : ''} ${t.state ?? ''} ${open ? 'open' : ''}`,
-          [ANCHOR_ATTR]: key
-        },
-        h('span', { class: 'dot' }),
-        h(
-          'div',
-          { class: 'turn-head' },
-          h('span', { class: 'who' }, who),
-          h('time', null, clock(t.at)),
-          t.state ? h('span', { class: 'flag' }, t.state) : null,
-          h(
-            'button',
-            {
-              type: 'button',
-              class: 'turn-toggle',
-              tabIndex: -1,
-              title: open ? 'Fold this turn' : 'Read the whole turn',
-              on: { click: () => setOpen(!open) }
-            },
-            open ? 'Less' : 'More',
-            icon('chevron', 12)
-          )
-        ),
-        text,
-        state.zoom > 0 ? tools : null
-      )
-    }
+    case 'commit':
+      return commitRow(item.commit)
+    case 'turn':
+      return turnRow(item.turn)
   }
+}
+
+function commitRow(commit: CommitRef) {
+  return h(
+    'li',
+    { class: 'row commit', [ANCHOR_ATTR]: `commit:${commit.hash}` },
+    h('time', { class: 't' }, clock(commit.at)),
+    h('span', { class: 'dot' }),
+    h(
+      'div',
+      { class: 'c' },
+      h(
+        'button',
+        {
+          class: 'commit-line',
+          title: `${commit.hash}\nClick to copy the hash`,
+          on: { click: () => void copy(commit.hash, `commit ${commit.short}`) }
+        },
+        h('code', null, commit.short),
+        h('span', { class: 'subject' }, commit.subject)
+      ),
+      h(
+        'div',
+        { class: 'meta' },
+        'commit',
+        h('span', { class: 'sep' }, '·'),
+        `${commit.files} file${commit.files === 1 ? '' : 's'}`
+      )
+    )
+  )
+}
+
+function turnRow(t: Turn) {
+  const level = ZOOM_LEVELS[state.zoom]!
+  const key = `turn:${t.id}`
+  const open = state.openTurns.has(t.id)
+  const setOpen = (next: boolean) => {
+    if (next) state.openTurns.add(t.id)
+    else state.openTurns.delete(t.id)
+    redrawAt(key)
+  }
+  // Only a shortened text opens; a drag that selects text to copy toggles nothing.
+  const toggle = () => {
+    if (isSelecting(window.getSelection())) return
+    if (open || isClamped(text)) setOpen(!open)
+  }
+  const placeholder = t.tools.length ? `Used ${t.tools.slice(0, 3).join(', ')}${t.tools.length > 3 ? '…' : ''}` : ''
+  const text = h(
+    'div',
+    {
+      class: `turn-text ${open ? 'open' : ''} ${t.text ? '' : 'placeholder'}`,
+      style: open ? '' : `-webkit-line-clamp: ${level.lines}`,
+      tabIndex: 0,
+      'aria-expanded': String(open),
+      [FOCUS_ATTR]: key,
+      on: {
+        click: toggle,
+        keydown: (event: KeyboardEvent) => {
+          if (event.key !== 'Enter' && event.key !== ' ') return
+          event.preventDefault()
+          toggle()
+        }
+      }
+    },
+    t.text || placeholder
+  )
+  const tools =
+    open && t.tools.length
+      ? h(
+          'div',
+          { class: 'tools' },
+          t.tools.map((name) => h('span', { class: 'chip' }, name))
+        )
+      : null
+  return h(
+    'li',
+    {
+      class: `row turn ${t.role} ${t.role === 'assistant' ? t.agent : ''} ${t.state ?? ''} ${open ? 'open' : ''}`,
+      [ANCHOR_ATTR]: key
+    },
+    h('time', { class: 't' }, clock(t.at)),
+    h('span', { class: 'dot' }),
+    h('div', { class: 'c' }, text, turnMeta(t, open, setOpen, key), tools)
+  )
 }
 
 /** The text is cut by its line clamp: there is more to read. */
@@ -716,6 +1062,31 @@ function markClamped() {
 
 /** A width change or showing again cuts texts anew without any redraw: measure them again then. */
 const clamps = new ClampRefresh((run) => requestAnimationFrame(run), markClamped)
+
+function filterChips(data: TimelineData) {
+  return h(
+    'div',
+    { class: 'chips', role: 'toolbar', 'aria-label': 'Timeline filter' },
+    TIMELINE_FILTERS.map((f) => {
+      const n = filterCount(data.turns, data.shots, data.commits ?? [], f.id)
+      return h(
+        'button',
+        {
+          class: `chipbtn ${state.filter === f.id ? 'on' : ''}`,
+          'aria-pressed': String(state.filter === f.id),
+          on: {
+            click: () => {
+              state.filter = f.id
+              render()
+            }
+          }
+        },
+        f.label,
+        f.id === 'all' ? null : count(n)
+      )
+    })
+  )
+}
 
 function timelineView() {
   if (!state.workspace) {
@@ -746,8 +1117,19 @@ function timelineView() {
     )
   }
   const level = ZOOM_LEVELS[state.zoom]!
-  const items = buildTimeline(data.turns, data.shots, { now: Date.now(), gapMs: level.gapMs, expanded: state.expanded })
-  parts.push(h('ol', { class: 'tl', 'aria-label': 'Session timeline' }, items.map(timelineItem)))
+  parts.push(filterChips(data))
+  const items = buildTimeline(data.turns, data.shots, {
+    now: Date.now(),
+    gapMs: level.gapMs,
+    expanded: state.expanded,
+    commits: data.commits ?? [],
+    filter: state.filter
+  })
+  if (state.filter !== 'all' && items.every((i) => i.kind === 'now' || i.kind === 'date')) {
+    parts.push(h('div', { class: 'empty small' }, 'Nothing of this kind in the loaded turns.'))
+  } else {
+    parts.push(h('ol', { class: 'tl', 'aria-label': 'Session timeline' }, items.map(timelineItem)))
+  }
   if (data.olderCursor !== null) {
     parts.push(
       h(
@@ -761,6 +1143,8 @@ function timelineView() {
   }
   return h('div', null, parts)
 }
+
+// ---------- drawing: Deliverables ----------
 
 let inlineSlider: { key: string; slider: Slider } | null = null
 /** One load per before/after pair: a failed pair waits for Retry or another pick, never redraws into a new request. */
@@ -824,7 +1208,7 @@ function inlineCompare() {
   return box
 }
 
-function shotsView() {
+function shotsSection() {
   const level = ZOOM_LEVELS[state.zoom]!
   const { before, after } = state
   const slot = (label: string, shot: Shot | null) =>
@@ -939,6 +1323,146 @@ function shotsView() {
   )
 }
 
+function copyButton(text: string, what: string) {
+  return h(
+    'button',
+    { class: 'iconbtn', title: `Copy ${what}`, on: { click: () => void copy(text, what) } },
+    icon('copy', 13)
+  )
+}
+
+function fileRow(file: FileDeliverable, now: number) {
+  return h(
+    'div',
+    { class: 'drow' },
+    h(
+      'button',
+      { class: 'dmain', title: `Open ${file.path} in Orca`, on: { click: () => void openFile(file) } },
+      icon('file', 13),
+      h('span', { class: 'dname' }, file.name),
+      h('span', { class: 'dpath' }, file.path),
+      h('span', { class: 'dmeta' }, `${file.kind === 'write' ? 'written' : 'edited'} · ${stamp(file.at, now)}`)
+    ),
+    copyButton(file.path, 'the path')
+  )
+}
+
+function commitItem(commit: CommitRef, now: number) {
+  return h(
+    'div',
+    { class: 'drow' },
+    h(
+      'div',
+      { class: 'dmain static' },
+      icon('commit', 13),
+      h('code', { class: 'dname' }, commit.short),
+      h('span', { class: 'dpath' }, commit.subject),
+      h('span', { class: 'dmeta' }, `${commit.files} file${commit.files === 1 ? '' : 's'} · ${stamp(commit.at, now)}`)
+    ),
+    copyButton(commit.hash, `commit ${commit.short}`)
+  )
+}
+
+function linkItem(link: LinkRef, now: number) {
+  return h(
+    'div',
+    { class: 'drow' },
+    h(
+      'button',
+      { class: 'dmain', title: link.url, on: { click: () => void openExternal(link.url) } },
+      icon('link', 13),
+      h('span', { class: 'dname' }, link.label),
+      h('span', { class: 'dmeta' }, stamp(link.timestamp, now))
+    ),
+    copyButton(link.url, 'the link')
+  )
+}
+
+function section(title: string, n: number, content: Node | Node[] | null, empty: string) {
+  return h('section', { class: 'dsec' }, h('h3', null, title, count(n)), n ? content : h('p', { class: 'hint' }, empty))
+}
+
+function deliverablesView() {
+  if (!state.selectedKey) return timelineView()
+  const loaded = state.deliverables?.key === state.selectedKey ? state.deliverables.value : null
+  const d = loaded ?? { files: [], commits: [], links: [], git: false }
+  const now = Date.now()
+  const filters: { id: DeliverableFilter; label: string; n: number }[] = [
+    { id: 'all', label: 'All', n: 0 },
+    { id: 'shots', label: 'Shots', n: state.shotsTotal },
+    { id: 'files', label: 'Files', n: d.files.length },
+    { id: 'commits', label: 'Commits', n: d.commits.length },
+    { id: 'links', label: 'Links', n: d.links.length }
+  ]
+  const f = state.deliverableFilter
+  const files = [...d.files].sort((a, b) => Number(b.markdown) - Number(a.markdown) || b.at - a.at)
+  return h(
+    'div',
+    null,
+    h(
+      'div',
+      { class: 'chips', role: 'toolbar', 'aria-label': 'Deliverables filter' },
+      filters.map((x) =>
+        h(
+          'button',
+          {
+            class: `chipbtn ${f === x.id ? 'on' : ''}`,
+            'aria-pressed': String(f === x.id),
+            on: {
+              click: () => {
+                state.deliverableFilter = x.id
+                render()
+              }
+            }
+          },
+          x.label,
+          x.id === 'all' ? null : count(x.n)
+        )
+      )
+    ),
+    !loaded ? h('p', { class: 'hint' }, 'Loading files, commits and links…') : null,
+    f === 'all' || f === 'shots' ? section('Shots', state.shotsTotal, shotsSection(), '') : null,
+    f === 'all' || f === 'files'
+      ? section(
+          'Files',
+          files.length,
+          h(
+            'div',
+            { class: 'dlist' },
+            files.map((x) => fileRow(x, now))
+          ),
+          'No workspace files written in this session.'
+        )
+      : null,
+    f === 'all' || f === 'commits'
+      ? section(
+          'Commits',
+          d.commits.length,
+          h(
+            'div',
+            { class: 'dlist' },
+            d.commits.map((x) => commitItem(x, now))
+          ),
+          d.git ? 'No commits while this session ran.' : 'This workspace is not a Git checkout.'
+        )
+      : null,
+    f === 'all' || f === 'links'
+      ? section(
+          'Links',
+          d.links.length,
+          h(
+            'div',
+            { class: 'dlist' },
+            d.links.map((x) => linkItem(x, now))
+          ),
+          'No links shared in this session.'
+        )
+      : null
+  )
+}
+
+// ---------- drawing: All active ----------
+
 function activeView() {
   if (!state.active.length) {
     return h(
@@ -989,8 +1513,313 @@ function activeView() {
   )
 }
 
+// ---------- drawing: sheets ----------
+
+function focusTerminalButton(terminalId: string | null) {
+  const workspaceId = state.workspace?.id ?? null
+  return h(
+    'button',
+    {
+      class: 'btn',
+      disabled: !workspaceId,
+      title: terminalId ? "Focus the agent's terminal" : 'Show the workspace',
+      on: { click: () => workspaceId && void jump(workspaceId, terminalId) }
+    },
+    icon('terminal', 13),
+    terminalId ? 'Focus terminal' : 'Show workspace'
+  )
+}
+
+function attentionSheet(which: AttentionItem['kind']) {
+  const items = (state.timeline?.attention ?? []).filter((i) => i.kind === which)
+  const now = Date.now()
+  if (!items.length)
+    return h('div', { class: 'empty' }, which === 'question' ? 'Nothing waits on you now.' : 'Nothing is stuck now.')
+  return items.map((item) =>
+    h(
+      'article',
+      { class: `attn-card ${which}` },
+      h(
+        'div',
+        { class: 'attn-head' },
+        icon(which === 'question' ? 'question' : 'alert', 14),
+        h('span', null, item.reason === 'asked' ? 'Asked' : item.reason),
+        h('time', null, `${duration(now - item.since)} ago`)
+      ),
+      h('div', { class: 'attn-title' }, item.title),
+      item.detail ? h('p', { class: 'hint' }, item.detail) : null,
+      item.options.length
+        ? h(
+            'ul',
+            { class: 'options' },
+            item.options.map((o) =>
+              h(
+                'li',
+                null,
+                h(
+                  'div',
+                  { class: 'opt' },
+                  h('b', null, optionLabel(o)),
+                  o.recommended ? h('span', { class: 'rec' }, 'Recommended') : null,
+                  o.description ? h('div', { class: 'hint' }, o.description) : null
+                ),
+                copyButton(optionLabel(o), 'the answer')
+              )
+            )
+          )
+        : null,
+      h(
+        'div',
+        { class: 'actions' },
+        which === 'question'
+          ? h(
+              'button',
+              { class: 'btn', on: { click: () => void copy(item.title, 'the question') } },
+              icon('copy', 13),
+              'Copy question'
+            )
+          : null,
+        focusTerminalButton(item.terminalId)
+      )
+    )
+  )
+}
+
+function turnSheet(t: Turn) {
+  const files = state.deliverables?.key === state.selectedKey ? state.deliverables.value.files : []
+  return h(
+    'div',
+    { class: 'turn-sheet' },
+    h(
+      'div',
+      { class: 'meta' },
+      h('span', { class: 'who' }, t.role === 'user' ? 'You' : agentName(t.agent)),
+      h('span', { class: 'sep' }, '·'),
+      stamp(t.at, Date.now()),
+      t.state ? h('span', { class: 'flag' }, t.state) : null
+    ),
+    h('div', { class: 'full-text' }, t.text || '(no text: tools only)'),
+    h(
+      'div',
+      { class: 'actions' },
+      t.text
+        ? h(
+            'button',
+            { class: 'btn', on: { click: () => void copy(t.text, 'the text') } },
+            icon('copy', 13),
+            'Copy text'
+          )
+        : null
+    ),
+    t.tools.length ? h('h3', null, 'Tools', count(t.tools.length)) : null,
+    t.tools.length
+      ? h(
+          'div',
+          { class: 'tools' },
+          t.tools.map((name) => h('span', { class: 'chip' }, name))
+        )
+      : null,
+    t.files?.length ? h('h3', null, 'Files', count(t.files.length)) : null,
+    t.files?.length
+      ? h(
+          'div',
+          { class: 'dlist' },
+          t.files.map((path) => {
+            const listed = files.find((f) => path.replace(/\\/g, '/').endsWith(f.path))
+            return listed
+              ? fileRow(listed, Date.now())
+              : h(
+                  'div',
+                  { class: 'drow' },
+                  h(
+                    'div',
+                    { class: 'dmain static' },
+                    icon('file', 13),
+                    h('span', { class: 'dname' }, baseName(path)),
+                    h('span', { class: 'dpath' }, path)
+                  ),
+                  copyButton(path, 'the path')
+                )
+          })
+        )
+      : null
+  )
+}
+
+function progressSheet() {
+  const progress = state.timeline?.progress ?? state.card?.progress ?? null
+  if (!progress) return h('div', { class: 'empty' }, 'This session keeps no checklist.')
+  const mark: Record<string, string> = { done: '✓', in_progress: '▸', blocked: '!', pending: '○' }
+  return h(
+    'div',
+    null,
+    progressBar(progress),
+    h(
+      'ol',
+      { class: 'steps' },
+      progress.steps.map((s) =>
+        h('li', { class: `step ${s.status}` }, h('span', { class: 'mark' }, mark[s.status]), h('span', null, s.text))
+      )
+    ),
+    progress.total > progress.steps.length
+      ? h('p', { class: 'hint' }, `+${progress.total - progress.steps.length} more steps`)
+      : null
+  )
+}
+
+function settingsSheet() {
+  const s = state.settings
+  if (!s) return h('div', { class: 'empty' }, 'Loading the settings…')
+  const enabled = s.summaryEnabled !== false
+  const language = s.summaryLanguage === 'follow' ? 'follow' : 'ko'
+  const every = typeof s.summaryEveryPrompts === 'number' ? s.summaryEveryPrompts : 3
+  const folder = typeof s.screenshotsDir === 'string' ? s.screenshotsDir : '~/screenshots'
+  const folderInput = h('input', { type: 'text', class: 'input', value: folder, 'aria-label': 'Screenshots folder' })
+  const rule = screenshotRule(folder)
+  return h(
+    'div',
+    { class: 'settings' },
+    h(
+      'label',
+      { class: 'set-row' },
+      h('input', {
+        type: 'checkbox',
+        checked: enabled,
+        on: { change: (e: Event) => void saveSetting('summaryEnabled', (e.target as HTMLInputElement).checked) }
+      }),
+      h(
+        'span',
+        null,
+        h('b', null, 'AI summary'),
+        h('span', { class: 'hint' }, 'Claude Haiku writes the goal, status and next step.')
+      )
+    ),
+    h(
+      'label',
+      { class: 'set-row col' },
+      h('b', null, 'Summary language'),
+      h(
+        'select',
+        {
+          class: 'input',
+          on: { change: (e: Event) => void saveSetting('summaryLanguage', (e.target as HTMLSelectElement).value) }
+        },
+        h('option', { value: 'ko', selected: language === 'ko' }, 'Korean (한국어)'),
+        h('option', { value: 'follow', selected: language === 'follow' }, 'Follow the conversation')
+      )
+    ),
+    h(
+      'label',
+      { class: 'set-row col' },
+      h('b', null, 'Summarize every N prompts'),
+      h('input', {
+        type: 'number',
+        class: 'input',
+        min: '1',
+        max: '20',
+        value: String(every),
+        on: {
+          change: (e: Event) => {
+            const n = Math.round(Number((e.target as HTMLInputElement).value))
+            if (n >= 1 && n <= 20) void saveSetting('summaryEveryPrompts', n)
+            else toast('Pick a number from 1 to 20')
+          }
+        }
+      })
+    ),
+    h(
+      'div',
+      { class: 'set-row col' },
+      h('b', null, 'Screenshots folder'),
+      h(
+        'div',
+        { class: 'inline' },
+        folderInput,
+        h(
+          'button',
+          {
+            class: 'btn',
+            on: {
+              click: () => {
+                const value = folderInput.value.trim()
+                if (value) void saveSetting('screenshotsDir', value)
+              }
+            }
+          },
+          'Save'
+        )
+      ),
+      h('span', { class: 'hint' }, 'Shots are read from <folder>/<project or workspace name>/.')
+    ),
+    h('h3', null, 'Screenshot rule for agents'),
+    h(
+      'p',
+      { class: 'hint' },
+      'Paste it into a project’s CLAUDE.md or AGENTS.md so agents save shots the Timeline shows.'
+    ),
+    h('pre', { class: 'rule' }, rule),
+    h(
+      'div',
+      { class: 'actions' },
+      h(
+        'button',
+        { class: 'btn primary', on: { click: () => void copy(rule, 'the rule for CLAUDE.md') } },
+        icon('copy', 13),
+        'Copy for CLAUDE.md'
+      ),
+      h(
+        'button',
+        { class: 'btn', on: { click: () => void copy(rule, 'the rule for AGENTS.md') } },
+        icon('copy', 13),
+        'Copy for AGENTS.md'
+      )
+    )
+  )
+}
+
+function sheetTitle(sheet: Sheet): string {
+  if (sheet.kind === 'turn') return sheet.turn.role === 'user' ? 'Your prompt' : `${agentName(sheet.turn.agent)} turn`
+  if (sheet.kind === 'attention') return sheet.which === 'question' ? 'Questions' : 'Stuck'
+  if (sheet.kind === 'progress') return 'Checklist'
+  return 'Settings'
+}
+
+function drawSheet() {
+  const sheet = sheets.current
+  sheetHost.hidden = !sheet
+  if (sheet !== shownSheet) sheetBody.scrollTop = 0
+  shownSheet = sheet
+  if (!sheet) {
+    sheetHead.replaceChildren()
+    sheetBody.replaceChildren()
+    return
+  }
+  const top = sheetBody.scrollTop
+  sheetHead.replaceChildren(
+    h(
+      'button',
+      { class: 'btn small', title: 'Back', on: { click: () => closeSheet(false) } },
+      icon('back', 13),
+      'Back'
+    ),
+    h('span', { class: 'sheet-title' }, sheetTitle(sheet)),
+    h('button', { class: 'iconbtn', title: 'Close', on: { click: () => closeSheet(true) } }, icon('close', 14))
+  )
+  const content =
+    sheet.kind === 'turn'
+      ? turnSheet(sheet.turn)
+      : sheet.kind === 'attention'
+        ? attentionSheet(sheet.which)
+        : sheet.kind === 'progress'
+          ? progressSheet()
+          : settingsSheet()
+  sheetBody.replaceChildren(...(Array.isArray(content) ? content : [content]))
+  sheetBody.scrollTop = top
+  sheetHost.setAttribute('aria-label', sheetTitle(sheet))
+}
+
 function compareBar() {
-  if (state.tab === 'shots' || state.view === 'active' || (!state.before && !state.after)) return null
+  if (state.tab === 'deliverables' || state.view === 'active' || (!state.before && !state.after)) return null
   const text = [state.before && `Before: ${state.before.title}`, state.after && `After: ${state.after.title}`]
     .filter(Boolean)
     .join('  ·  ')
@@ -1005,8 +1834,8 @@ function compareBar() {
         class: 'btn',
         on: {
           click: () => {
-            state.tab = 'shots'
-            render()
+            state.deliverableFilter = 'shots'
+            showTab('deliverables')
           }
         }
       },
@@ -1045,14 +1874,20 @@ export function render(): void {
   let content: Node
   if (state.loading) content = h('div', { class: 'empty' }, 'Loading…')
   else if (state.view === 'active') content = activeView()
-  else if (state.tab === 'shots') content = shotsView()
+  else if (state.tab === 'deliverables') content = deliverablesView()
   else content = timelineView()
-  head.replaceChildren(topBar(), state.view === 'session' ? sessionPicker() : '')
+  head.replaceChildren(topBar(), stripRow(), tabsRow(), attentionRow() ?? '')
   body.replaceChildren(state.error ? h('div', { class: 'notice', role: 'alert' }, state.error) : '', content)
   foot.replaceChildren(compareBar() ?? '', state.toast ? h('div', { class: 'toast', role: 'status' }, state.toast) : '')
+  drawSheet()
   markClamped()
   clamps.drew(body.clientWidth)
   restoreAnchor(body, anchor)
+  if (restoreAt) {
+    // The item read when the sheet opened goes back where it was, even if turns arrived above meanwhile.
+    restoreAnchor(body, restoreAt)
+    restoreAt = null
+  }
   refocus(focused)
 }
 
@@ -1070,8 +1905,16 @@ export function start(): void {
     state.card = card
     render()
   })
+  orca.settings.onDidChange(() => {
+    if (state.settings) void loadSettings()
+  })
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && state.menuOpen) {
+    if (event.key !== 'Escape') return
+    if (sheets.current) {
+      closeSheet(false)
+      return
+    }
+    if (state.menuOpen) {
       state.menuOpen = false
       render()
     }
