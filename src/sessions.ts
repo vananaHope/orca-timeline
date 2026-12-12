@@ -36,6 +36,24 @@ export function agentKind(agent: string | null | undefined): AgentKind | null {
   return null
 }
 
+/** A session key (`agent:id`) longer than this is no session the worker knows: requests naming one are refused. */
+export const MAX_SESSION_KEY_CHARS = 256
+/** Session and agent titles are cut to this many characters wherever they come from. */
+export const MAX_SESSION_TITLE_CHARS = 300
+
+/** A title cut to `MAX_SESSION_TITLE_CHARS`, on one line. */
+export function sessionTitle(title: string | null | undefined): string {
+  const flat = String(title ?? '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return flat.length > MAX_SESSION_TITLE_CHARS ? `${flat.slice(0, MAX_SESSION_TITLE_CHARS - 1)}…` : flat
+}
+
+/** True for a string that can be a session key: a known agent, an id, and not too long. */
+export function isSessionKey(key: unknown): key is string {
+  return typeof key === 'string' && key.length <= MAX_SESSION_KEY_CHARS && parseSessionKey(key) !== null
+}
+
 export function sessionKey(agent: AgentKind, sessionId: string): string {
   return `${agent}:${sessionId}`
 }
@@ -172,11 +190,16 @@ export class SessionTracker {
    * A request may name a session the panel listed for a workspace that has lost the focus since;
    * that one is refused.
    */
-  async belongsToFocused(key: string, focusedNow?: FocusedWorkspace | null): Promise<boolean> {
+  async belongsToFocused(
+    key: string,
+    focusedNow?: FocusedWorkspace | null,
+    options: { fresh?: boolean } = {}
+  ): Promise<boolean> {
     const focused = focusedNow === undefined ? await this.focusedWorkspace() : focusedNow
     if (!focused) return false
     const workspace = SessionTracker.workspaceKey(focused)
-    if (this.listed?.workspace === workspace && this.listed.keys.has(key)) return true
+    // `fresh`: the sessions are listed again, so a session gone since the last listing no longer counts.
+    if (!options.fresh && this.listed?.workspace === workspace && this.listed.keys.has(key)) return true
     const { sessions } = await this.listSessions(focused)
     return sessions.some((s) => s.key === key)
   }
@@ -195,6 +218,8 @@ export class SessionTracker {
     const { ref, contextId } = focused
     const sessions = new Map<string, SessionInfo>()
     const put = (info: SessionInfo) => {
+      // An id too long for a key is skipped: no request could name it.
+      if (info.key.length > MAX_SESSION_KEY_CHARS) return
       const existing = sessions.get(info.key)
       if (!existing) return sessions.set(info.key, info)
       sessions.set(info.key, {
@@ -287,7 +312,7 @@ export class SessionTracker {
         const cwd = t?.workspaces?.[0]
         return !cwd || botRoot(cwd) === workspaceBot
       })
-    ).map((s) => ({ ...s, title: s.title || `${s.agent} ${s.sessionId.slice(0, 8)}` }))
+    ).map((s) => ({ ...s, title: sessionTitle(s.title) || `${s.agent} ${s.sessionId.slice(0, 8)}` }))
     for (const s of list) this.sessionInfo.set(s.key, s)
     this.listed = { workspace: SessionTracker.workspaceKey(focused), keys: new Set(list.map((s) => s.key)) }
     return { workspace: ref, sessions: list, selectedKey: list[0]?.key ?? null }
@@ -345,7 +370,7 @@ export class SessionTracker {
       const agents = (result?.agents ?? []).map((a) => ({
         terminalId: a.terminalId,
         agent: a.agent,
-        title: a.title,
+        title: a.title === null ? null : sessionTitle(a.title),
         state: a.state,
         stateStartedAt: a.stateStartedAt
       }))

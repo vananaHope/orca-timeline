@@ -3,14 +3,18 @@ import type { Shot, TimelineData, Turn } from '../protocol'
 import { ago, dayLabel, duration } from '../ui/format'
 import { clampPercent, keyStep } from '../ui/slider'
 import {
+  ATTENTION_TICK_MS,
   canSummarize,
+  clearShots,
   isFrameVisible,
   loadSessionParts,
   PairLoadGate,
+  refreshesQuietly,
+  tickRefreshes,
   TimelineRefreshGate,
   type PanelView
 } from './refresh'
-import { buildTimeline, joinOlderPage, mergeTurnPages, refreshTimeline, toggleFold } from './timeline'
+import { buildTimeline, filterCount, joinOlderPage, mergeTurnPages, refreshTimeline, toggleFold } from './timeline'
 
 const BASE = new Date(2026, 11, 12, 9, 0).getTime()
 const min = (m: number) => BASE + m * 60_000
@@ -48,7 +52,9 @@ function kinds(items: ReturnType<typeof buildTimeline>): string[] {
         ? `${i.open ? '-' : '+'}${i.count}`
         : i.kind === 'gap'
           ? `gap${i.label}`
-          : i.kind
+          : i.kind === 'commit'
+            ? `c:${i.commit.short}`
+            : i.kind
   )
 }
 
@@ -133,7 +139,7 @@ test('refresh: Haiku may start only while the Timeline tab shows in a visible pa
   })
   assert.equal(canSummarize(view()), true)
   assert.equal(canSummarize(view({ visible: false })), false, 'hidden (whenHidden: keep)')
-  assert.equal(canSummarize(view({ tab: 'shots' })), false, 'Shots tab')
+  assert.equal(canSummarize(view({ tab: 'deliverables' })), false, 'Deliverables tab')
   assert.equal(canSummarize(view({ view: 'active' })), false, 'All active')
   assert.equal(isFrameVisible({ visibilityState: 'visible' }, { innerWidth: 320, innerHeight: 600 }), true)
   assert.equal(isFrameVisible({ visibilityState: 'hidden' }, { innerWidth: 320, innerHeight: 600 }), false)
@@ -145,10 +151,11 @@ test('refresh: changes heard while the Timeline is out of sight load once, when 
   const shown: PanelView = { visible: true, view: 'session', tab: 'timeline' }
   assert.equal(gate.request(shown), true, 'visible Timeline: load now')
   assert.equal(gate.request({ ...shown, visible: false }), false, 'hidden: kept')
-  assert.equal(gate.request({ ...shown, tab: 'shots' }), false, 'Shots: kept')
+  assert.equal(gate.request({ ...shown, tab: 'deliverables' }), false, 'Deliverables: kept')
   assert.equal(gate.request({ ...shown, view: 'active' }), false, 'All active: kept')
   assert.equal(gate.hasPending, true)
-  assert.equal(gate.resume({ ...shown, tab: 'shots' }), false, 'still not on Timeline')
+  assert.equal(gate.resume({ ...shown, tab: 'deliverables' }), true, 'Deliverables shows: its timeline loads once')
+  assert.equal(gate.resume({ ...shown, tab: 'deliverables' }), false, 'and only once; the summary still waits')
   assert.equal(gate.resume(shown), true, 'back on Timeline: one load')
   assert.equal(gate.resume(shown), false, 'nothing kept any more')
   assert.equal(gate.hasPending, false)
@@ -192,6 +199,10 @@ function page(turns: Turn[], window: number, olderCursor: number | null): Timeli
     session: { key: 'claude:s' } as TimelineData['session'],
     turns,
     shots: [],
+    commits: [],
+    attention: [],
+    progress: null,
+    stats: null,
     userPromptCount: 0,
     olderCursor,
     totalTurns: turns.length,
@@ -243,4 +254,87 @@ test('inline compare: a pair is asked for once; after a failure only Retry or an
   assert.deepEqual(gate.stateOf('a|b'), { kind: 'idle' })
   assert.equal(gate.succeed('c|d'), true)
   assert.deepEqual(gate.stateOf('c|d'), { kind: 'idle' })
+})
+
+test('timeline: commits show in place; filters keep questions, shots, files or commits, and fold nothing', () => {
+  const turns = [
+    turn(0, 'user', 0),
+    { ...turn(1, 'assistant', 1), files: ['src/a.ts'] },
+    turn(2, 'assistant', 2),
+    turn(3, 'assistant', 3, 'asked'),
+    turn(4, 'assistant', 4)
+  ]
+  const commits = [{ hash: 'f'.repeat(40), short: 'fffffff', subject: 'feat', at: min(5), files: 1 }]
+  const base = { now: min(30), gapMs: 60 * 60_000, expanded: new Set<string>(), commits }
+  assert.deepEqual(kinds(buildTimeline(turns, [shot], base)), [
+    'now',
+    'date',
+    'shot',
+    'c:fffffff',
+    't4',
+    't3',
+    't2',
+    '+1',
+    't0'
+  ])
+  assert.deepEqual(kinds(buildTimeline(turns, [shot], { ...base, filter: 'questions' })), ['now', 'date', 't3'])
+  assert.deepEqual(kinds(buildTimeline(turns, [shot], { ...base, filter: 'shots' })), ['now', 'date', 'shot'])
+  assert.deepEqual(kinds(buildTimeline(turns, [shot], { ...base, filter: 'files' })), ['now', 'date', 't1'])
+  assert.deepEqual(kinds(buildTimeline(turns, [shot], { ...base, filter: 'commits' })), ['now', 'date', 'c:fffffff'])
+  assert.equal(filterCount(turns, [shot], commits, 'all'), 7)
+  assert.equal(filterCount(turns, [shot], commits, 'questions'), 1)
+  assert.equal(filterCount(turns, [shot], commits, 'shots'), 1)
+  assert.equal(filterCount(turns, [shot], commits, 'files'), 1)
+  assert.equal(filterCount(turns, [shot], commits, 'commits'), 1)
+})
+
+test('refresh: Deliverables still reloads the timeline (Questions, Stuck); the summary waits for Timeline', () => {
+  const deliverables: PanelView = { visible: true, view: 'session', tab: 'deliverables' }
+  assert.equal(refreshesQuietly(deliverables), true)
+  assert.equal(canSummarize(deliverables), false, 'no Haiku run from Deliverables')
+  assert.equal(refreshesQuietly({ ...deliverables, visible: false }), false, 'a hidden panel waits')
+  assert.equal(refreshesQuietly({ ...deliverables, tab: 'timeline' }), false, 'the Timeline loads through the gate')
+  assert.equal(refreshesQuietly({ ...deliverables, view: 'active' }), false)
+})
+
+test('refresh: a running session is looked at again every minute so Stuck shows in time; others are not', () => {
+  assert.ok(ATTENTION_TICK_MS <= 60_000)
+  assert.equal(tickRefreshes({ running: true }), true)
+  assert.equal(tickRefreshes({ running: false }), false)
+  assert.equal(tickRefreshes(null), false)
+  // No timeline loaded yet (another session was picked while hidden): the listed session decides.
+  assert.equal(tickRefreshes(null, { running: true }), true)
+  assert.equal(tickRefreshes(undefined, { running: false }), false)
+  assert.equal(tickRefreshes({ running: false }, { running: true }), false, 'the loaded timeline is newer')
+})
+
+test('refresh: hidden on Deliverables, a session switch loads its timeline and Questions when the panel shows', () => {
+  const gate = new TimelineRefreshGate()
+  const deliverables: PanelView = { visible: true, view: 'session', tab: 'deliverables' }
+  const hidden = { ...deliverables, visible: false }
+  // Another session took the place while the panel was hidden: nothing loads yet.
+  assert.equal(gate.request(hidden), false)
+  assert.equal(refreshesQuietly(hidden), false)
+  // Shown again, still on Deliverables: the new session's timeline loads (no summary yet).
+  assert.equal(gate.resume(deliverables), true)
+  assert.equal(canSummarize(deliverables), false, 'the load is quiet: Haiku does not start')
+  assert.equal(gate.resume(deliverables), false, 'a resize or focus later loads nothing more')
+  // A tick on Deliverables loads quietly at once and keeps the summary for the Timeline.
+  assert.equal(gate.request(deliverables) || refreshesQuietly(deliverables), true)
+  assert.equal(gate.resume(deliverables), false)
+  assert.equal(gate.resume({ ...deliverables, tab: 'timeline' }), true, 'the Timeline then loads with its summary')
+})
+
+test('shots: another workspace shows no shot, folder, page or pair of the previous one until its own load', () => {
+  const shot = { id: 'old' }
+  const state = {
+    shots: [shot, { id: 'old-2' }],
+    shotsFolder: '<screenshotsDir>/previous',
+    shotsNext: 2,
+    shotsTotal: 9,
+    before: shot,
+    after: { id: 'old-2' }
+  }
+  clearShots(state)
+  assert.deepEqual(state, { shots: [], shotsFolder: null, shotsNext: null, shotsTotal: 0, before: null, after: null })
 })

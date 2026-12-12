@@ -1,5 +1,6 @@
 import { assert, test } from 'orca/testing'
 import { ANCHOR_ATTR, captureAnchor, isSelecting, restoreAnchor, type AnchorElement, type ScrollBox } from './scroll'
+import { SheetStack } from './view'
 
 /** A scroll box 300px tall whose top sits 100px down the page, holding items stacked top to bottom. */
 class FakeBox implements ScrollBox {
@@ -111,4 +112,33 @@ test('toggle: a drag that selects text is not a press', () => {
   assert.equal(isSelecting({ isCollapsed: true, toString: () => '' }), false)
   assert.equal(isSelecting({ isCollapsed: false, toString: () => '  ' }), false)
   assert.equal(isSelecting({ isCollapsed: false, toString: () => 'copy me' }), true)
+})
+
+test('scroll: a drill-down sheet opens over the panel and closes back to the same reading position', () => {
+  const box = new FakeBox(rows(30))
+  box.scrollTop = 410
+  const reading = box.topOf('turn:t10')
+  const sheets = new SheetStack<string, ReturnType<typeof captureAnchor>>()
+  sheets.open('turn', captureAnchor(box), 'sheet:turn:t10')
+  // Redraws while the sheet is open: new turns arrive above, each redraw keeps the reading item.
+  const redrawAnchor = captureAnchor(box)
+  box.redraw([{ key: 'turn:new', height: 120 }, ...rows(30)])
+  restoreAnchor(box, redrawAnchor)
+  const entry = sheets.close()!
+  assert.equal(entry.opener, 'sheet:turn:t10')
+  const closeAnchor = captureAnchor(box)
+  box.redraw([{ key: 'turn:new', height: 120 }, ...rows(30)])
+  restoreAnchor(box, closeAnchor)
+  restoreAnchor(box, entry.position)
+  assert.equal(box.topOf('turn:t10'), reading, 'the item read before the sheet is where it was')
+  assert.equal(box.scrollTop, 530)
+})
+
+test('scroll: a sheet opened at the very top closes back to the top, showing what arrived', () => {
+  const box = new FakeBox(rows(30))
+  const sheets = new SheetStack<string, ReturnType<typeof captureAnchor>>()
+  sheets.open('settings', captureAnchor(box))
+  box.redraw([{ key: 'turn:new', height: 40 }, ...rows(30)])
+  restoreAnchor(box, sheets.back()!.position)
+  assert.equal(box.scrollTop, 0)
 })

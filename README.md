@@ -1,25 +1,56 @@
 # Session Timeline (orca-timeline)
 
-An Orca plugin that shows what your coding agents did in the focused workspace: a turn-by-turn
-timeline of Claude Code, Codex and Antigravity sessions, an Info Card summarized by Claude Haiku,
-pull request and issue badges, shared links, and screenshots you can compare before and after.
+An Orca plugin that shows what your coding agents did in the focused workspace: a compact turn-by-turn
+timeline of Claude Code, Codex and Antigravity sessions with injected noise removed, an Info Card summarized by
+Claude Haiku with the agent's checklist progress, the questions agents wait on and the agents that seem stuck, the
+files, commits, links and screenshots a session produced, and a before/after screenshot compare.
 
 ## Features
 
 - **Timeline panel** (right sidebar, `Timeline`)
-  - Session picker with agent badges (`CC` Claude Code, `CX` Codex, `AG` Antigravity) and a running dot; the most
-    recently active session is picked automatically.
-  - **Info Card**: goal, status and next step (Claude Haiku), clickable PR and issue badges, and shared links with
-    the time they appeared. Refresh it by hand at any time.
-  - **Timeline**: `Now` and date headers, a vertical line, wavy markers for long gaps (`(1h 2m)`), `You` /
-    `Claude` / `Codex` / `Antigravity` turns with the tools they called, questions and waits highlighted in red,
-    runs of turns folded behind `+N` (`Hide N` folds them again), and screenshot cards in place. A shortened turn
-    opens in place with a click or `More` and folds with `Less`; selecting its text to copy toggles nothing, and
-    redraws keep the scroll position. `-` / `+` zoom changes how much detail shows.
-  - **Shots** tab: every screenshot of the workspace; pick two for an inline before/after slider or a large tab.
+  - **Header**: session picker with agent badges (`CC` Claude Code, `CX` Codex, `AG` Antigravity) and a running
+    dot (the most recently active session is picked automatically), `⚙` settings and `-` / `+` zoom. Under it one
+    live line counts the agents working and waiting in every workspace; a press opens **All active**.
+  - **Info Card**: goal, status and next step (Claude Haiku), then one stats line (`turns · files · commits · shots ·
+active time`), a segmented progress bar with `N of M steps done` taken from the agent's own checklist
+    (`TodoWrite`, `TaskCreate` / `TaskUpdate`, `update_plan`, `update_steps`; a press lists the steps), and
+    `Links (N) ▸`, folded by default and opened in place without moving the page. Refresh (Haiku) and **Copy**
+    (the card as Markdown) sit at its bottom right. No PR or issue badges.
+  - **Questions** (blue) and **Stuck** (red) pinned under the tabs while the session has them. Questions: a question
+    tool the agent waits on (with its options, the recommended one marked), or the last message of an agent that
+    waits on you. Stuck: the agent is blocked, has worked with no activity for 15 minutes, or its last 3 tool calls
+    failed. A press opens the details with **Copy** for the question and each answer, and **Focus terminal**.
+  - **Tabs** `Timeline [N]` · `Deliverables [N]` · `All active [N]`.
+  - **Timeline**: filter chips `All` / `Questions` / `Shots` / `Files` / `Commits`; a time column, a vertical axis
+    with dots, wavy markers for long gaps, one line of text per turn with a light meta line (who, tools, files
+    written), commits and screenshot cards in place, and runs of turns folded behind `+N`. A shortened turn opens in
+    place with a click or `More` and folds with `Less`; selecting its text toggles nothing, and redraws keep the
+    reading position and focus. `-` / `+` zoom changes how much detail shows.
+  - **Drilldown sheets** (a turn's full text, a question, the stuck reasons, the checklist, settings) slide over the
+    panel with `← Back` and `×`; closing one puts the panel back where it was.
+  - **Deliverables**: `All` / `Shots` / `Files` / `Commits` / `Links`. Shots keeps the before/after picker, the
+    inline slider and the large compare tab; Files opens a written file in an Orca editor or copies its path;
+    Commits and Links copy or open.
   - **All active (N)**: running agents of every workspace; click one to jump to its terminal or workspace.
+  - **⚙ Settings** inside the panel (`orca.settings.set`) with the screenshot rule below, ready to copy for
+    `CLAUDE.md` or `AGENTS.md`.
+- **Status bar**: `? 2 waiting · 3 active` while agents wait on you (warning tone when one is blocked), `3 active`
+  while they work, `Timeline` when nothing runs. A press toggles the sidebar.
 - **Shot Compare editor**: a large before/after slider (drag, or `←` / `→`, Shift for bigger steps) with time
   badges, swap, fit / 1:1, and a side-by-side PNG export.
+
+## What the timeline leaves out
+
+Agents' transcripts carry text nobody typed. The parsers of all three agents clean every message the same way
+(`src/clean.ts`):
+
+- `NO_REPLY` / `NO REPLY` answers are hidden, and turns left empty after cleaning are dropped.
+- Injected blocks go with their content: `<system-reminder>`, `<SYSTEM_MESSAGE>`, `<ADDITIONAL_METADATA>`,
+  `<local-command-stdout>`, `<command-name>` and the like. `<USER_REQUEST>` keeps its text but loses the tags.
+- Orca notices go: `[Orca: …]` (with `<<< … >>>` quotes), `[Orca rules update: …]`, `[Your SOUL.md was updated …]`,
+  `[Your MEMORY.md changed …]`.
+- Agent mail (`──── From: … (kind) ────`) folds to `✉ kind · sender: subject` and the first line of its body;
+  `[Payload: …]`, `[To give this worker …]` and `[Agent mail. …]` go.
 
 ## How it reads sessions
 
@@ -63,16 +94,17 @@ Save one before and one after a visual change, and mention the saved path in you
 
 The plugin runs as a `trusted-worker` (its own Node process with your user account's access) and asks for:
 
-| Capability        | Used for                                                              |
-| ----------------- | --------------------------------------------------------------------- |
-| `workspace:read`  | the focused workspace, every workspace's status, workspace events     |
-| `workspace:write` | `workspace.open`, `terminal.focus`, `editor.open` for the compare tab |
-| `agent:read`      | running agents and their status                                       |
-| `history:read`    | session titles and running flags from Orca's history                  |
-| `storage:own`     | cached summaries, hook-detected shots, the compare files it created   |
-| `settings:own`    | the settings below                                                    |
+| Capability        | Used for                                                                       |
+| ----------------- | ------------------------------------------------------------------------------ |
+| `workspace:read`  | the focused workspace, every workspace's status, workspace events              |
+| `workspace:write` | `workspace.open`, `terminal.focus`, `editor.open` (compare tab, written files) |
+| `agent:read`      | running agents and their status                                                |
+| `history:read`    | session titles and running flags from Orca's history                           |
+| `storage:own`     | cached summaries, hook-detected shots, the compare files it created            |
+| `settings:own`    | the settings below, also changed from the panel's `⚙`                          |
 
 - It never launches agents or types into terminals (no `agent:launch`, `terminal:send`) and makes no network calls.
+  The status bar item is the manifest's own `statusBarItems` entry, updated with `statusBar.update`.
 - Transcripts and screenshots are only read. The only files it writes are temporary compare files in
   `<workspace>/.session-timeline/` (which ignores itself with a `.gitignore` of `*`, and is added once to the
   repository's `info/exclude`). They are created only as new files, never through a symbolic link or junction, and
@@ -86,16 +118,41 @@ The plugin runs as a `trusted-worker` (its own Node process with your user accou
   (`claude.exe` on Windows, never a `.cmd` shim), without a shell. The excerpt (first prompt and the latest turns)
   has API keys, tokens, cloud keys, `.env` secrets, private keys and URL credentials masked first. Each summary uses
   your Claude plan's usage. Set `SESSION_TIMELINE_CLAUDE` to an absolute path to pick a specific `claude` binary.
+- Commits come from a read-only `git log` (at most 50, in the session's time window), run like `claude`: a
+  verified absolute `git` (`git.exe` on Windows, never a `.cmd`), no shell, `windowsHide`, killed after 5 seconds,
+  at most 1 MiB of output, with prompts, optional locks, pagers, fsmonitor, external diff and text conversion
+  off. Variables that would point it at another repository, index, object store or config (`GIT_DIR`,
+  `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_CONFIG_*`, …) are removed from its environment. It runs only in a
+  workspace that is itself a Git checkout reached through no symbolic link or junction, and only when
+  `git rev-parse` names that workspace as the top of the checkout (a linked worktree's `.git` must point back).
+- Files come from the agent's own write and edit tool calls (`Write`, `Edit`, `MultiEdit`, `apply_patch`, Codex
+  file changes, Antigravity's `write_to_file` / `replace_file_content`, …). Only plain files inside the workspace
+  are listed (no path outside it, no symbolic link or junction on the way, nothing under `.git/`,
+  `node_modules/` or `.session-timeline/`), and only when the call's own result says it succeeded (a Codex patch
+  counts only when its output shows it was applied, such as exit code 0 or `Success. Updated the following files:`,
+  and says no failure; a call that never got a result counts as nothing).
+  `file.open` opens only a file the Deliverables list showed, and checks everything again right before each
+  `editor.open`, never from a cache: the same workspace has the focus, the session is still in a freshly listed
+  set of its sessions, its transcript names the file, and the file is still the one listed (same device and inode
+  as when the list was made, no link swapped in).
+- Links that carry a secret (`?token=`, `&sig=`, `user:password@`, …) are never listed, shown or copied; the Info
+  Card's Markdown copy masks secrets in its title, summary and checklist. In text, the values of signature and
+  token parameters inside URLs (`sig`, `session`, `X-Amz-Signature`, `X-Amz-Credential`, `access_token`, `api_key`,
+  `key`, …) become `[REDACTED]`, in the copied recent turns and in the Haiku excerpt alike. Names are read as a
+  server reads them (`%73ig` is `sig`, `token[]` is `token`), and a URL inside a parameter (`?redirect=https://…`,
+  also percent-encoded) is checked the same way, for masking and for leaving links out alike. Session keys over 256 characters are
+  refused, titles are cut to 300, and every answer is checked whole against its byte budget before it leaves.
 - Panels and the compare editor cannot read files or name one: the worker gives each image it listed a random id
   and serves only those, in chunks of 288 KiB, after checking that the file is still the same plain file (no
   symbolic link or junction anywhere in its path, same device and inode). A shot id is tied to the workspace it
   was listed for: a panel can read or compare only shots of the focused workspace. Requests for a session check
   that it belongs to the focused workspace, and the shots a request lists are tied to that same workspace, even if
   the focus moves meanwhile. Tool-hook images are kept only when Orca names their workspace.
-- Every answer to the panel stays under 512 KiB: long timelines and big shot lists come a page at a time, and
+- Every answer to the panel stays under 512 KiB: long timelines and big shot lists come a page at a time (a
+  timeline page holds at most 352 KiB of turns, 96 KiB of shots and 48 KiB of commits, attention and progress), and
   `.json`/`.txt` notes larger than 64 KiB are ignored. A turn lists at most 32 tool calls (then `+N more`), a
   workspace lists at most 1,000 shots (looking at no more than 20,000 folder entries), and an Info Card stays under
-  192 KiB (40 links and 40 PR/issue badges at most). A failed summary never keeps the timeline from showing.
+  192 KiB (40 links and 60 checklist steps at most). A failed summary never keeps the timeline from showing.
 
 ## Settings
 
@@ -108,9 +165,10 @@ The plugin runs as a `trusted-worker` (its own Node process with your user accou
 
 Haiku starts by itself only while the panel is visible with the Timeline tab open: the first time, then every
 `summaryEveryPrompts` new prompts, or right away after `summaryLanguage` changes. Changes that arrive while the
-panel is hidden, or shows Shots or All active, wait until the Timeline shows again. Refresh (or **Session Timeline:
+panel is hidden, or shows Deliverables or All active, wait until the Timeline shows again; on Deliverables the
+timeline itself (Questions, Stuck) still loads, so it is current as soon as the panel shows. Refresh (or **Session Timeline:
 Refresh summary of the latest session**) runs it at any time. Stopping the plugin stops a running summary. Without `claude`, or
-with the summary off, the card still shows the title, latest turns, PR and issue badges and links.
+with the summary off, the card still shows the title, latest turns, stats, progress and links.
 
 ## Commands
 
@@ -133,10 +191,13 @@ orca plugin dev watch . --check   # load into Orca; the first load asks you to a
 Layout:
 
 - `src/protocol.ts`: the panel / editor ↔ worker contract
-- `src/worker.ts`: request handlers, events, the tool hook, commands
-- `src/parsers/`: Claude Code, Codex and Antigravity transcript readers
+- `src/worker.ts`: request handlers, events, the tool hook, the status bar, commands
+- `src/parsers/`: Claude Code, Codex and Antigravity transcript readers; `src/clean.ts`: the noise they remove
+- `src/activity.ts`: checklists, written files and questions in tool calls; `src/deliverables.ts`: files, stats,
+  Questions and Stuck; `src/git.ts`: session commits; `src/statusbar.ts`: the status bar text
 - `src/sessions.ts`, `src/shots.ts`, `src/summary.ts`, `src/redact.ts`, `src/compare.ts`, `src/exec.ts`
-- `src/panel/`: the Timeline panel; `src/compare-editor/`: the Shot Compare editor; `src/ui/`: shared UI
+- `src/panel/`: the Timeline panel (`view.ts` holds its pure helpers); `src/compare-editor/`: the Shot Compare
+  editor; `src/ui/`: shared UI
 - `GLOSSARY.md`, `docs/adr/`, `docs/agents/orchestration.md`
 
 ## License

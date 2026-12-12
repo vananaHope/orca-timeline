@@ -1,21 +1,22 @@
 // The Info Card: rule-based facts always, plus a Claude Haiku summary that runs lazily and is cached.
 import type { ClaudeRunner } from './exec.ts'
 import type { ParsedTranscript } from './parsers/builder.ts'
-import { jsonBytes } from './budget.ts'
-import type { InfoCard, IssueRef, LinkRef } from './protocol.ts'
-import { buildExcerpt } from './redact.ts'
+import { fitItem, jsonBytes } from './budget.ts'
+import type { InfoCard, LinkRef, Progress, SessionStats } from './protocol.ts'
+import { buildExcerpt, isSensitiveUrl, redact } from './redact.ts'
 
 /** An Info Card answer stays under this many UTF-8 bytes of JSON, whatever the transcript holds. */
 export const CARD_BUDGET_BYTES = 192 * 1024
 export const MAX_CARD_LINKS = 40
-export const MAX_CARD_REFERENCES = 40
 /** A longer URL is dropped, not cut: a cut URL is a wrong link. */
 export const MAX_CARD_URL_CHARS = 2048
 const MAX_CARD_TITLE_CHARS = 300
+const MAX_CARD_KEY_CHARS = 256
 const MAX_CARD_FIELD_CHARS = 400
 const MAX_CARD_LABEL_CHARS = 200
 const MAX_CARD_NOTICE_CHARS = 600
 const MAX_CARD_RECENT_CHARS = 220
+const MAX_CARD_STEP_CHARS = 200
 
 function cut(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text
@@ -23,19 +24,21 @@ function cut(text: string, max: number): string {
 
 function cardLinks(links: readonly LinkRef[]): LinkRef[] {
   return links
-    .filter((l) => typeof l.url === 'string' && l.url.length <= MAX_CARD_URL_CHARS)
+    .filter((l) => typeof l.url === 'string' && l.url.length <= MAX_CARD_URL_CHARS && !isSensitiveUrl(l.url))
     .slice(0, MAX_CARD_LINKS)
-    .map((l) => ({ ...l, label: cut(String(l.label ?? ''), MAX_CARD_LABEL_CHARS) }))
+    .map((l) => ({ ...l, label: cut(redact(String(l.label ?? '')), MAX_CARD_LABEL_CHARS) }))
 }
 
-function cardReferences(refs: readonly IssueRef[]): IssueRef[] {
-  return refs.slice(0, MAX_CARD_REFERENCES).map((r) => {
-    const out: IssueRef = { kind: r.kind, number: r.number }
-    if (typeof r.url === 'string' && r.url.length <= MAX_CARD_URL_CHARS) out.url = r.url
-    if (typeof r.repo === 'string') out.repo = cut(r.repo, MAX_CARD_LABEL_CHARS)
-    return out
-  })
+/** The checklist as the card carries it: each step's text capped. */
+function cardProgress(progress: Progress | null | undefined): Progress | null {
+  if (!progress || !progress.total) return null
+  return {
+    ...progress,
+    steps: progress.steps.map((s) => ({ ...s, text: cut(redact(s.text), MAX_CARD_STEP_CHARS) }))
+  }
 }
+
+export const EMPTY_STATS: SessionStats = { turnCount: 0, fileCount: 0, commitCount: 0, shotCount: 0, activeMs: 0 }
 
 export const SUMMARY_MODEL = 'haiku'
 
@@ -151,7 +154,13 @@ export function parseSummaryOutput(stdout: string): Pick<CachedSummary, 'goal' |
   }
 }
 
-export type CardSource = { key: string; title: string; parsed: ParsedTranscript | null }
+export type CardSource = {
+  key: string
+  title: string
+  parsed: ParsedTranscript | null
+  /** Counts shown at once; files, commits and shots come from the worker. */
+  stats?: SessionStats
+}
 
 /** `allowStart: false` returns the card without starting a Haiku run (the panel is hidden, or not on Timeline). */
 export type CardOptions = { force?: boolean; allowStart?: boolean }
@@ -169,15 +178,17 @@ export function buildCard(
     .reverse()
     .map((t) => ({ role: t.role, text: cut(t.text, MAX_CARD_RECENT_CHARS), at: t.at }))
   const field = (value: string | null | undefined) =>
-    typeof value === 'string' ? cut(value, MAX_CARD_FIELD_CHARS) : null
+    typeof value === 'string' ? cut(redact(value), MAX_CARD_FIELD_CHARS) : null
   const card: InfoCard = {
-    key: source.key,
-    title: cut(source.title, MAX_CARD_TITLE_CHARS),
+    // Keys are checked where requests come in; a longer one here is cut so the card stays within its budget.
+    key: source.key.length > MAX_CARD_KEY_CHARS ? source.key.slice(0, MAX_CARD_KEY_CHARS) : source.key,
+    title: cut(redact(source.title), MAX_CARD_TITLE_CHARS),
     goal: field(cached?.goal),
     status: field(cached?.status),
     nextStep: field(cached?.nextStep),
     links: cardLinks(parsed?.links ?? []),
-    references: cardReferences(parsed?.references ?? []),
+    stats: source.stats ?? { ...EMPTY_STATS, turnCount: parsed?.turns.length ?? 0, activeMs: parsed?.activeMs ?? 0 },
+    progress: cardProgress(parsed?.progress),
     recent,
     engine: cached ? 'haiku' : 'rules',
     generatedAt: cached?.generatedAt ?? null,
@@ -187,10 +198,16 @@ export function buildCard(
   }
   // Each part is capped above; text that escapes to many bytes is caught here, the least needed parts first.
   while (jsonBytes(card) > CARD_BUDGET_BYTES) {
-    if (card.references.length) card.references.pop()
-    else if (card.links.length) card.links.pop()
+    if (card.links.length) card.links.pop()
     else if (card.recent.length) card.recent.pop()
+    else if (card.progress && card.progress.steps.length) card.progress.steps.pop()
     else break
+  }
+  // Still too big (a huge key or title from somewhere unexpected): everything but the key is cut to fit.
+  if (jsonBytes(card) > CARD_BUDGET_BYTES) {
+    const { key, ...rest } = card
+    const fitted = fitItem(rest, CARD_BUDGET_BYTES - jsonBytes({ key }) - 16)
+    return { ...fitted, key }
   }
   return card
 }

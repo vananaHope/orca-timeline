@@ -51,11 +51,21 @@ export function parseClaudeEntries(entries: readonly Record<string, unknown>[], 
       }
       if (!Array.isArray(content)) continue
       const texts: string[] = []
+      const results = content.filter((block) => asRecord(block)?.type === 'tool_result').length
       for (const block of content) {
         const record = asRecord(block)
         if (!record) continue
-        if (record.type === 'tool_result') builder.toolText(jsonText(record.content), at)
-        else if (record.type === 'text') texts.push(asString(record.text) ?? '')
+        if (record.type === 'tool_result') {
+          // `toolUseResult` describes the entry's one result; with several it names none of them for sure.
+          const output =
+            results === 1 && entry.toolUseResult !== undefined ? [entry.toolUseResult, record.content] : record.content
+          // A result that names no call settles the oldest call that named none either, so a failed
+          // Write without an id never counts as written.
+          const callId = asString(record.tool_use_id)
+          const failed = record.is_error === true || /^\s*<tool_use_error>/.test(contentText(record.content))
+          builder.toolResult(at, !failed, { callId, output, inOrder: !callId })
+          builder.toolText(jsonText(record.content), at)
+        } else if (record.type === 'text') texts.push(asString(record.text) ?? '')
       }
       const text = stripInjected(texts.join('\n'))
       if (text && !isSyntheticPrompt(text)) builder.user(text, at)
@@ -72,7 +82,12 @@ export function parseClaudeEntries(entries: readonly Record<string, unknown>[], 
       if (record.type === 'text') builder.assistantText(asString(record.text) ?? '', at)
       else if (record.type === 'tool_use') {
         const name = asString(record.name) ?? 'tool'
-        builder.tool(name, at, { asks: ASK_TOOLS.has(name), waits: WAIT_TOOLS.has(name) })
+        builder.tool(name, at, {
+          asks: ASK_TOOLS.has(name),
+          waits: WAIT_TOOLS.has(name),
+          input: record.input,
+          callId: asString(record.id)
+        })
         builder.toolText(jsonText(record.input), at)
       }
     }

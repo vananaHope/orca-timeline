@@ -51,10 +51,15 @@ export function parseAntigravityEntries(
       for (const call of calls) {
         const record = asRecord(call)
         const name = asString(record?.name) ?? 'tool'
-        builder.tool(name, at, { asks: ASK_TOOLS.test(name) })
+        // Steps that follow name no call, so calls are settled in order rather than by id.
+        builder.tool(name, at, { asks: ASK_TOOLS.test(name), input: record?.args })
         builder.toolText(jsonText(record?.args), at)
       }
     } else {
+      // A step's own status: a failed one counts toward a run of failures. An answer comes as USER_INPUT.
+      const status = asString(entry.status)
+      // Steps name no call: each settles the oldest call still waiting (a failed write lists no file).
+      if (status) builder.toolResult(at, !/ERROR|FAIL/i.test(status), { closesQuestion: false, inOrder: true })
       builder.toolText(asString(entry.content) ?? '', at)
       if (Array.isArray(entry.media)) builder.toolText(jsonText(entry.media), at)
     }

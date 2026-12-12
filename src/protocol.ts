@@ -18,6 +18,76 @@ export type Turn = {
   tools: string[]
   /** `asked`: the assistant asked the person something; `waiting`: it waits on the person now. */
   state?: 'asked' | 'waiting'
+  /** Files the assistant wrote or edited during the turn, as its tools named them (at most 12). */
+  files?: string[]
+}
+
+export type StepStatus = 'done' | 'in_progress' | 'pending' | 'blocked'
+
+/** One item of the checklist an agent keeps with its to-do tool (`TodoWrite`, `update_plan`, …). */
+export type ProgressStep = { text: string; status: StepStatus }
+
+/** The agent's latest checklist; absent when the session never used a to-do tool. */
+export type Progress = {
+  steps: ProgressStep[]
+  done: number
+  total: number
+  /** 0–100, rounded. */
+  percent: number
+  /** Steps per status over the whole checklist, even when `steps` holds only its first ones. */
+  counts?: Record<StepStatus, number>
+  /** Epoch ms of the snapshot. */
+  updatedAt: number
+}
+
+/** Counts shown on the Info Card at once, Haiku or not. */
+export type SessionStats = {
+  turnCount: number
+  fileCount: number
+  commitCount: number
+  shotCount: number
+  /** Time with activity, gaps over a few minutes left out. */
+  activeMs: number
+}
+
+export type QuestionOption = { label: string; description: string | null; recommended: boolean }
+
+/**
+ * Something that needs the person: a `question` the agent waits on (an open question tool, or a
+ * waiting agent's last message), or a `stuck` agent (blocked, silent while working, failing).
+ */
+export type AttentionItem = {
+  kind: 'question' | 'stuck'
+  id: string
+  title: string
+  detail: string | null
+  options: QuestionOption[]
+  /** Epoch ms since when it waits or is stuck. */
+  since: number
+  reason: 'asked' | 'waiting' | 'blocked' | 'idle' | 'failures'
+  /** The terminal running the agent, to focus it. */
+  terminalId: string | null
+}
+
+/** A file of the workspace the session wrote or edited. */
+export type FileDeliverable = {
+  /** Relative to the workspace, forward slashes: what `file.open` takes. */
+  path: string
+  name: string
+  at: number
+  kind: 'write' | 'edit'
+  markdown: boolean
+}
+
+/** A commit made in the workspace while the session ran. */
+export type CommitRef = { hash: string; short: string; subject: string; at: number; files: number }
+
+export type Deliverables = {
+  files: FileDeliverable[]
+  commits: CommitRef[]
+  links: LinkRef[]
+  /** The workspace is a Git repository the worker could read. */
+  git: boolean
 }
 
 export type LinkRef = { label: string; url: string; timestamp: number }
@@ -76,7 +146,8 @@ export type InfoCard = {
   status: string | null
   nextStep: string | null
   links: LinkRef[]
-  references: IssueRef[]
+  stats: SessionStats
+  progress: Progress | null
   /** The newest turns, for the rule-based fallback. */
   recent: { role: 'user' | 'assistant'; text: string; at: number }[]
   /** `haiku` when the LLM fields come from Claude Haiku, `rules` when only rule-based fields exist. */
@@ -95,6 +166,12 @@ export type TimelineData = {
   turns: Turn[]
   /** The session's shots; only in the first page. */
   shots: Shot[]
+  /** Commits made while the session ran, newest first; only in the first page. */
+  commits: CommitRef[]
+  /** What needs the person now; only in the first page. */
+  attention: AttentionItem[]
+  progress: Progress | null
+  stats: SessionStats | null
   userPromptCount: number
   /** Pass as `before` to get the turns before these; null when these reach the first turn. */
   olderCursor: number | null
@@ -169,6 +246,10 @@ declare module 'orca' {
       input: { key: string; force?: boolean; allowSummarize?: boolean }
       output: InfoCard
     }
+    /** Files the session wrote, commits made meanwhile and links it shared, for the Deliverables tab. */
+    'session.deliverables': { input: { key: string }; output: Deliverables }
+    /** Opens a file the session wrote (a `FileDeliverable.path` of the focused workspace) in an Orca editor tab. */
+    'file.open': { input: { key: string; path: string }; output: { opened: boolean } }
     /** Every workspace with running agents. */
     'active.list': { output: { workspaces: ActiveWorkspace[] } }
     /** Shows a workspace, or focuses one terminal in it. */

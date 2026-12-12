@@ -1,5 +1,7 @@
 // Rule-based extraction from transcript text: links, pull requests and issues, image paths.
+import { cleanMessage } from './clean.ts'
 import type { IssueRef, LinkRef } from './protocol.ts'
+import { isSensitiveUrl } from './redact.ts'
 
 const URL_RE = /\bhttps?:\/\/[^\s<>"'`\])}]+/gi
 const GITHUB_REF_RE = /\bhttps?:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/(pull|issues)\/(\d+)\b/gi
@@ -66,7 +68,8 @@ export class LinkCollector {
 
   add(text: string, timestamp: number): void {
     for (const url of findUrls(text)) {
-      if (this.seen.has(url)) continue
+      // A link with a secret in it (`?token=`, `user:pass@`) is left out: it cannot be shown masked and still work.
+      if (this.seen.has(url) || isSensitiveUrl(url)) continue
       this.seen.set(url, { label: linkLabel(url), url, timestamp })
     }
   }
@@ -115,12 +118,9 @@ export function preview(text: string, max = 600): string {
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat
 }
 
-/** Removes `<system-reminder>`-style blocks agents inject into user messages. */
+/** Removes what agents and Orca inject into a message (`<system-reminder>`, `[Orca: …]`, mail boilerplate). */
 export function stripInjected(text: string): string {
-  return text
-    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, ' ')
-    .replace(/<(environment_context|user_instructions|local-command-stdout|local-command-stderr)>[\s\S]*?<\/\1>/gi, ' ')
-    .trim()
+  return cleanMessage(text)
 }
 
 /** True when the last sentence of an assistant message asks the person something. */

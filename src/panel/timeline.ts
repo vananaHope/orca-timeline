@@ -1,5 +1,5 @@
 // Builds the drawn timeline from turns and shots. Pure: unit-tested in Node.
-import type { Shot, TimelineData, Turn } from '../protocol'
+import type { CommitRef, Shot, TimelineData, Turn } from '../protocol'
 import { dayKey, dayLabel, duration } from '../ui/format'
 
 export type TimelineItem =
@@ -10,6 +10,18 @@ export type TimelineItem =
   /** A run of folded turns: `+N` while closed; while `open`, a button that folds them again, drawn above them. */
   | { kind: 'fold'; id: string; ids: string[]; count: number; role: Turn['role']; open: boolean }
   | { kind: 'shot'; shot: Shot }
+  | { kind: 'commit'; commit: CommitRef }
+
+/** The one-click filters above the timeline. */
+export type TimelineFilter = 'all' | 'questions' | 'shots' | 'files' | 'commits'
+
+export const TIMELINE_FILTERS: { id: TimelineFilter; label: string }[] = [
+  { id: 'all', label: 'All' },
+  { id: 'questions', label: 'Questions' },
+  { id: 'shots', label: 'Shots' },
+  { id: 'files', label: 'Files' },
+  { id: 'commits', label: 'Commits' }
+]
 
 /** Zoom levels: gaps shorter than `gapMs` are not marked; `lines` is how much text a turn shows. */
 export const ZOOM_LEVELS = [
@@ -24,9 +36,36 @@ export type TimelineOptions = {
   gapMs: number
   /** Ids of folded turns the person opened: a run stays open while any of its turns is in it. */
   expanded: ReadonlySet<string>
+  /** Commits made while the session ran, drawn in place. */
+  commits?: readonly CommitRef[]
+  /** Only questions, shots, turns that wrote files, or commits; nothing folds then. */
+  filter?: TimelineFilter
 }
 
-type Entry = { at: number; turn?: Turn; shot?: Shot }
+type Entry = { at: number; turn?: Turn; shot?: Shot; commit?: CommitRef }
+
+/** True when an entry shows under `filter`. */
+function shows(entry: Entry, filter: TimelineFilter): boolean {
+  if (filter === 'all') return true
+  if (filter === 'questions') return !!entry.turn?.state
+  if (filter === 'shots') return !!entry.shot
+  if (filter === 'commits') return !!entry.commit
+  return !!entry.turn?.files?.length
+}
+
+/** How many items a filter keeps, for the count on its chip. */
+export function filterCount(
+  turns: readonly Turn[],
+  shots: readonly Shot[],
+  commits: readonly CommitRef[],
+  filter: TimelineFilter
+): number {
+  if (filter === 'all') return turns.length + shots.length + commits.length
+  if (filter === 'questions') return turns.filter((t) => t.state).length
+  if (filter === 'shots') return shots.length
+  if (filter === 'commits') return commits.length
+  return turns.filter((t) => t.files?.length).length
+}
 
 function foldable(turn: Turn): boolean {
   return !turn.state
@@ -44,10 +83,14 @@ export function buildTimeline(
   options: TimelineOptions
 ): TimelineItem[] {
   const order = new Map(turns.map((turn, index) => [turn.id, index]))
+  const filter = options.filter ?? 'all'
   const entries: Entry[] = [
     ...turns.map((turn): Entry => ({ at: turn.at, turn })),
-    ...shots.map((shot): Entry => ({ at: shot.at, shot }))
-  ].sort((a, b) => b.at - a.at || (a.turn && b.turn ? (order.get(b.turn.id) ?? 0) - (order.get(a.turn.id) ?? 0) : 0))
+    ...shots.map((shot): Entry => ({ at: shot.at, shot })),
+    ...(options.commits ?? []).map((commit): Entry => ({ at: commit.at, commit }))
+  ]
+    .filter((entry) => shows(entry, filter))
+    .sort((a, b) => b.at - a.at || (a.turn && b.turn ? (order.get(b.turn.id) ?? 0) - (order.get(a.turn.id) ?? 0) : 0))
 
   const items: TimelineItem[] = [{ kind: 'now', at: options.now }]
   let lastDay: string | null = null
@@ -63,8 +106,8 @@ export function buildTimeline(
       items.push({ kind: 'date', key: day, label: dayLabel(entry.at, options.now) })
       lastDay = day
     }
-    if (entry.shot) {
-      items.push({ kind: 'shot', shot: entry.shot })
+    if (entry.shot || entry.commit) {
+      items.push(entry.shot ? { kind: 'shot', shot: entry.shot } : { kind: 'commit', commit: entry.commit! })
       lastAt = entry.at
       i++
       continue
@@ -73,7 +116,7 @@ export function buildTimeline(
     items.push({ kind: 'turn', turn })
     lastAt = entry.at
     i++
-    if (!foldable(turn)) continue
+    if (filter !== 'all' || !foldable(turn)) continue
     // The rest of the run: same speaker, same day, no gap, no shot between, nothing asking.
     const run: Turn[] = []
     let j = i

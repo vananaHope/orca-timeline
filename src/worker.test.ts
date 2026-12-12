@@ -1,13 +1,14 @@
 // Runs the worker's activate(orca) over Orca's mock host, with fixture transcripts and a fake Haiku.
-import { existsSync, readdirSync, readFileSync, utimesSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync } from 'node:fs'
 import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { JsonValue } from 'orca'
 import { ANSWER_BUDGET_BYTES, jsonBytes } from './budget.ts'
 import type { ClaudeRunner } from './exec.ts'
+import type { GitRunner } from './git.ts'
 import type { InfoCard } from './protocol.ts'
-import { claudeEntries, iso, png, sandbox, T0, write, writeClaude } from './test-fixtures.ts'
-import { createWorker, KEEP_COMPARE_FILES, shotReadRoute } from './worker.ts'
+import { claudeEntries, claudeNoisyEntries, iso, link, png, sandbox, T0, write, writeClaude } from './test-fixtures.ts'
+import { commitWindow, createWorker, KEEP_COMPARE_FILES, shotReadRoute } from './worker.ts'
 
 const NOW = T0 + 80 * 60_000
 
@@ -21,11 +22,18 @@ async function until(check: () => boolean, label: string, ms = 3000): Promise<vo
 
 const HAIKU_ANSWER = '{"goal":"다크 모드 완성","status":"PR 리뷰 대기","nextStep":"PR #34 병합 여부 결정"}'
 
-function setup(options: { runner?: ClaudeRunner; storage?: Record<string, JsonValue> } = {}) {
+function setup(
+  options: {
+    runner?: ClaudeRunner
+    storage?: Record<string, JsonValue>
+    git?: GitRunner
+    entries?: (ws: string) => unknown[]
+  } = {}
+) {
   const box = sandbox()
   const ws = join(box.root, 'ws')
   const screenshots = join(box.root, 'screenshots')
-  writeClaude(box.env, ws, 's1')
+  writeClaude(box.env, ws, 's1', options.entries?.(ws))
   write(join(ws, 'shots', 'after-dark.png'), png())
   const folderShot = write(join(screenshots, 'app', 'header.png'), png())
   write(join(screenshots, 'app', 'header.txt'), 'Header before\nOld colours')
@@ -35,6 +43,7 @@ function setup(options: { runner?: ClaudeRunner; storage?: Record<string, JsonVa
   const worker = createWorker({
     env: box.env,
     now: () => NOW,
+    ...(options.git ? { git: options.git } : {}),
     runner:
       options.runner ??
       (async (prompt) => {
@@ -93,6 +102,7 @@ function setup(options: { runner?: ClaudeRunner; storage?: Record<string, JsonVa
         truncated: false
       },
       'editor.open': { opened: true },
+      'statusBar.update': { ok: true },
       'terminal.focus': { focused: true },
       'workspace.open': { opened: true }
     }
@@ -141,7 +151,12 @@ test('worker: sessions, timeline, Info Card with a lazy Haiku run, shots and chu
     const card = await worker.request('session.summary', { key: 'claude:s1', allowSummarize: true })
     assert.equal(card.pending, true)
     assert.equal(card.engine, 'rules')
-    assert.ok(card.references.some((r) => r.kind === 'pr' && r.number === 34))
+    assert.equal('references' in card, false, 'the card has no PR or issue badges')
+    assert.ok(
+      card.links.some((l) => l.url.endsWith('/pull/34')),
+      'a PR link stays among the links'
+    )
+    assert.equal(card.stats.turnCount, timeline.turns.length)
     await until(() => worker.posts.some((p) => p.event === 'summary.updated'), 'summary.updated')
     const updated = worker.posts.find((p) => p.event === 'summary.updated')!.payload as InfoCard
     assert.equal(updated.goal, '다크 모드 완성')
@@ -652,6 +667,329 @@ test('worker: All active, jumps, events and commands', async () => {
     assert.match(String(await worker.command('session-timeline.refreshSummary')), /summary/)
     assert.match(String(await worker.command('session-timeline.cleanupCompare')), /removed 0/)
     assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    box.dispose()
+  }
+})
+
+test('worker: commits are looked for from just before the first event to just after the last', () => {
+  assert.equal(commitWindow(null, null, NOW), null)
+  assert.deepEqual(commitWindow({ startedAt: T0, updatedAt: T0 + 60_000 }, null, NOW), {
+    from: T0 - 2 * 60_000,
+    to: T0 + 11 * 60_000
+  })
+  assert.deepEqual(
+    commitWindow({ startedAt: T0, updatedAt: T0 + 60_000 }, { createdAt: T0, updatedAt: T0, running: true }, NOW),
+    { from: T0 - 2 * 60_000, to: NOW },
+    'a running session reaches now'
+  )
+})
+
+test('worker: the timeline carries counts, progress, attention and commits; Deliverables lists files, commits and links', async () => {
+  const gitCalls: { args: readonly string[]; cwd: string }[] = []
+  const R = '\x1e'
+  const F = '\x1f'
+  const git: GitRunner = async (args, cwd) => {
+    gitCalls.push({ args, cwd })
+    if (args.includes('rev-parse')) return `${cwd}\n${join(cwd, '.git')}\n`
+    return `${R}${'c'.repeat(40)}${F}ccccccc${F}${Math.floor((T0 + 8 * 60_000) / 1000)}${F}feat: progress bar\n\ndocs/progress.md\n`
+  }
+  const {
+    box,
+    ws,
+    host,
+    worker: w
+  } = setup({ git, entries: (dir) => claudeNoisyEntries(dir.replace(/\\/g, '/'), 's1') })
+  mkdirSync(join(ws, '.git'), { recursive: true })
+  write(join(ws, 'docs', 'progress.md'), '# progress')
+  write(join(ws, 'src', 'panel', 'bar.ts'), 'export {}')
+  const worker = await mountWorker({ default: w.activate, deactivate: w.deactivate }, { host })
+  try {
+    await worker.request('sessions.list')
+    const timeline = await worker.request('session.timeline', { key: 'claude:s1' })
+    assert.ok(
+      timeline.turns.every((t) => !/NO_REPLY|\[Orca|SOUL\.md|<system-reminder/.test(t.text)),
+      'no noise in the turns'
+    )
+    assert.equal(timeline.progress?.percent, 33)
+    assert.deepEqual(
+      timeline.attention.map((a) => [a.kind, a.reason, a.title, a.terminalId]),
+      [['question', 'asked', 'Which colour should done steps use?', 'term-1']]
+    )
+    assert.deepEqual(
+      timeline.commits.map((c) => c.subject),
+      ['feat: progress bar']
+    )
+    assert.deepEqual(timeline.stats, {
+      turnCount: timeline.turns.length,
+      fileCount: 2,
+      commitCount: 1,
+      shotCount: timeline.shots.length,
+      activeMs: timeline.stats!.activeMs
+    })
+    assert.equal(gitCalls.length, 2, 'rev-parse, then log')
+    assert.equal(gitCalls[0]!.cwd, ws)
+
+    const card = await worker.request('session.summary', { key: 'claude:s1' })
+    assert.equal(card.stats.fileCount, 2)
+    assert.equal(card.stats.commitCount, 1)
+    assert.equal(card.progress?.total, 3)
+
+    const deliverables = await worker.request('session.deliverables', { key: 'claude:s1' })
+    assert.deepEqual(
+      deliverables.files.map((f) => [f.path, f.kind, f.markdown]),
+      [
+        ['src/panel/bar.ts', 'edit', false],
+        ['docs/progress.md', 'write', true]
+      ]
+    )
+    assert.equal(deliverables.git, true)
+    assert.equal(deliverables.commits.length, 1)
+    assert.equal(gitCalls.length, 2, 'commits are cached while the transcript stays the same')
+
+    assert.deepEqual(await worker.request('file.open', { key: 'claude:s1', path: 'docs/progress.md' }), {
+      opened: true
+    })
+    assert.deepEqual(host.callsOf('editor.open').at(-1), { workspaceId: 'wl-1', path: 'docs/progress.md' })
+    await assert.rejects(
+      worker.request('file.open', { key: 'claude:s1', path: '../secret.md' }),
+      /not one this session wrote/
+    )
+    await assert.rejects(
+      worker.request('file.open', { key: 'claude:s1', path: 'package.json' }),
+      /not one this session wrote/
+    )
+    await assert.rejects(
+      worker.request('session.deliverables', { key: 'claude:other' }),
+      /not in the focused workspace/
+    )
+    assert.ok(jsonBytes(timeline) < ANSWER_BUDGET_BYTES)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    box.dispose()
+  }
+})
+
+test('worker: the status bar shows who waits, live, even with no panel open', async () => {
+  const { box, host, worker: w } = setup()
+  const worker = await mountWorker({ default: w.activate, deactivate: w.deactivate }, { host })
+  try {
+    await until(() => host.callsOf('statusBar.update').length > 0, 'statusBar.update', 4000)
+    assert.deepEqual(host.callsOf('statusBar.update').at(-1), {
+      id: 'summary',
+      icon: 'activity',
+      visible: true,
+      text: '? 1 waiting',
+      tone: 'accent',
+      tooltip: 'Session Timeline: 1 agent needs you, 1 running. Click to open the Timeline.'
+    })
+    host.respond('agents.list', {
+      agents: [
+        {
+          terminalId: 'term-1',
+          title: 'Claude',
+          agent: 'claude',
+          state: 'working',
+          stateStartedAt: NOW,
+          sessionId: 's1'
+        },
+        { terminalId: 'term-2', title: 'Codex', agent: 'codex', state: 'working', stateStartedAt: NOW }
+      ]
+    })
+    await worker.emit('agent.status.changed', { workspaceId: 'ctx-1', paneKey: 'p', state: 'working', receivedAt: NOW })
+    await until(
+      () => (host.callsOf('statusBar.update').at(-1) as { text?: string } | undefined)?.text === '2 active',
+      'the badge follows the agents'
+    )
+    const calls = host.callsOf('statusBar.update').length
+    await worker.emit('agent.status.changed', { workspaceId: 'ctx-1', paneKey: 'p', state: 'working', receivedAt: NOW })
+    await new Promise((resolve) => setTimeout(resolve, 700))
+    assert.equal(host.callsOf('statusBar.update').length, calls, 'an unchanged badge is not sent again')
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    box.dispose()
+  }
+})
+
+test('worker: file.open checks again right before opening: a swapped file, a link or a moved focus is refused', async () => {
+  const git: GitRunner = async (args, cwd) => (args.includes('rev-parse') ? `${cwd}\n${join(cwd, '.git')}\n` : '')
+  const {
+    box,
+    ws,
+    host,
+    worker: w
+  } = setup({ git, entries: (dir) => claudeNoisyEntries(dir.replace(/\\/g, '/'), 's1') })
+  const file = write(join(ws, 'docs', 'progress.md'), '# progress')
+  const worker = await mountWorker({ default: w.activate, deactivate: w.deactivate }, { host })
+  try {
+    await worker.request('sessions.list')
+    await worker.request('session.deliverables', { key: 'claude:s1' })
+    const open = () => worker.request('file.open', { key: 'claude:s1', path: 'docs/progress.md' })
+
+    const list = () => worker.request('session.deliverables', { key: 'claude:s1' })
+    assert.deepEqual(await open(), { opened: true })
+
+    // Turned into a folder after it was listed: refused at once.
+    rmSync(file)
+    mkdirSync(file)
+    await assert.rejects(open(), /not one this session wrote/)
+    // Put back as a new file at the same path: not the file that was listed, so refused without
+    // any editor.open, until the Deliverables list shows it again.
+    rmSync(file, { recursive: true })
+    write(file, '# progress')
+    const before = host.callsOf('editor.open').length
+    await assert.rejects(open(), /not one this session wrote/)
+    assert.equal(host.callsOf('editor.open').length, before, 'a replaced file is never handed to editor.open')
+    await list()
+    assert.deepEqual(await open(), { opened: true })
+
+    // The first editor.open fails and the file is swapped meanwhile: the retry is refused.
+    const opens = host.callsOf('editor.open').length
+    host.respond('editor.open', () => {
+      const other = write(join(box.root, 'swap.md'), '# swapped')
+      rmSync(file)
+      renameSync(other, file)
+      throw new Error('no such workspace')
+    })
+    await assert.rejects(open(), /not one this session wrote/)
+    assert.equal(host.callsOf('editor.open').length, opens + 1, 'no second editor.open for a swapped file')
+
+    // The first editor.open fails and the focus moves meanwhile: the retry is refused.
+    host.respond('editor.open', () => {
+      host.respond('workspace.readContext', {
+        workspaceId: 'ctx-2',
+        branch: 'dev',
+        displayName: 'other',
+        terminals: []
+      })
+      throw new Error('no such workspace')
+    })
+    await list()
+    await assert.rejects(open(), /not in the focused workspace/)
+    host.respond('workspace.readContext', { workspaceId: 'ctx-1', branch: 'main', displayName: 'app', terminals: [] })
+    host.respond('editor.open', { opened: true })
+
+    await list()
+    // A folder on the way swapped for a link (a junction on Windows) to the same files elsewhere.
+    const elsewhere = join(box.root, 'elsewhere')
+    write(join(elsewhere, 'progress.md'), '# elsewhere')
+    rmSync(join(ws, 'docs'), { recursive: true })
+    if (link(elsewhere, join(ws, 'docs'), 'dir')) await assert.rejects(open(), /not one this session wrote/)
+  } finally {
+    await worker.deactivate()
+    box.dispose()
+  }
+})
+
+test('worker: file.open lists the sessions again: a session gone since the panel listed it opens nothing', async () => {
+  const git: GitRunner = async (args, cwd) => (args.includes('rev-parse') ? `${cwd}\n${join(cwd, '.git')}\n` : '')
+  const {
+    box,
+    ws,
+    host,
+    worker: w
+  } = setup({ git, entries: (dir) => claudeNoisyEntries(dir.replace(/\\/g, '/'), 's1') })
+  write(join(ws, 'docs', 'progress.md'), '# progress')
+  const worker = await mountWorker({ default: w.activate, deactivate: w.deactivate }, { host })
+  try {
+    await worker.request('sessions.list')
+    await worker.request('session.deliverables', { key: 'claude:s1' })
+    // The session goes away: Orca no longer lists it and its transcript is moved off. The worker's
+    // last listing still has it, but file.open lists again and refuses before any editor.open.
+    host.respond('agent.listSessions', { sessions: [], truncated: false })
+    host.respond('agents.list', { agents: [] })
+    const projects = join(box.env.home, '.claude', 'projects')
+    renameSync(projects, join(box.root, 'moved-projects'))
+    const before = host.callsOf('editor.open').length
+    await assert.rejects(
+      worker.request('file.open', { key: 'claude:s1', path: 'docs/progress.md' }),
+      /not in the focused workspace/
+    )
+    assert.equal(host.callsOf('editor.open').length, before, 'no editor.open for a session that is gone')
+  } finally {
+    await worker.deactivate()
+    box.dispose()
+  }
+})
+
+test('worker: an over-long session key is refused, and titles are cut to 300 characters', async () => {
+  const { box, host, worker: w } = setup()
+  host.respond('agent.listSessions', {
+    sessions: [
+      {
+        sessionId: 's1',
+        agent: 'claude',
+        title: 'T'.repeat(5000),
+        workspaceId: 'wl-1',
+        hostId: 'local',
+        branch: 'main',
+        createdAt: T0,
+        updatedAt: T0 + 71 * 60_000,
+        messageCount: 6,
+        totalTokens: 100,
+        running: true
+      },
+      {
+        sessionId: 'x'.repeat(400),
+        agent: 'claude',
+        title: 'long id',
+        workspaceId: 'wl-1',
+        hostId: 'local',
+        branch: 'main',
+        createdAt: T0,
+        updatedAt: T0,
+        messageCount: 1,
+        totalTokens: 1,
+        running: false
+      }
+    ],
+    truncated: false
+  })
+  const worker = await mountWorker({ default: w.activate, deactivate: w.deactivate }, { host })
+  try {
+    const { sessions } = await worker.request('sessions.list')
+    assert.ok(sessions.every((s) => s.title.length <= 300 && s.key.length <= 256))
+    assert.ok(!sessions.some((s) => s.title === 'long id'), 'a session whose key would be too long is not listed')
+    for (const method of ['session.timeline', 'session.summary', 'session.deliverables'] as const) {
+      await assert.rejects(worker.request(method, { key: `claude:${'x'.repeat(400)}` }), /not in the focused workspace/)
+    }
+    await assert.rejects(
+      worker.request('file.open', { key: `claude:${'k'.repeat(10_000)}`, path: 'a.md' }),
+      /not in the focused workspace/
+    )
+    const card = await worker.request('session.summary', { key: 'claude:s1' })
+    assert.ok(card.title.length <= 300)
+    assert.ok(jsonBytes(card) <= 192 * 1024)
+  } finally {
+    await worker.deactivate()
+    box.dispose()
+  }
+})
+
+test('worker: a workspace with no agent session yet still lists its screenshots folder', async () => {
+  const { box, screenshots, host, worker: w } = setup()
+  const fresh = join(box.root, 'fresh')
+  mkdirSync(fresh, { recursive: true })
+  write(join(screenshots, 'fresh', 'landing.png'), png())
+  host.respond('workspace.readContext', { workspaceId: 'ctx-9', branch: 'main', displayName: 'fresh', terminals: [] })
+  host.respond('workspace.list', {
+    workspaces: [
+      { id: 'wl-9', kind: 'folder', name: 'fresh', project: 'fresh', path: fresh, branch: 'main', hostId: 'local' }
+    ],
+    truncated: false
+  })
+  host.respond('agents.list', { agents: [] })
+  host.respond('agent.listSessions', { sessions: [], truncated: false })
+  const worker = await mountWorker({ default: w.activate, deactivate: w.deactivate }, { host })
+  try {
+    const listed = await worker.request('sessions.list')
+    assert.equal(listed.selectedKey, null)
+    const { shots, total } = await worker.request('shots.list', { key: null })
+    assert.equal(total, 1)
+    assert.equal(shots[0]!.fileName, 'landing.png')
   } finally {
     await worker.deactivate()
     box.dispose()

@@ -1,15 +1,21 @@
 import { assert, test } from 'orca/testing'
 import type { ParsedTranscript } from './parsers/builder.ts'
 import type { Turn } from './protocol.ts'
-import { buildExcerpt, redact } from './redact.ts'
+import { buildExcerpt, isSecretParamName, isSensitiveUrl, redact } from './redact.ts'
 import { jsonBytes } from './budget.ts'
-import { fakeSecrets as fake, unsplit } from './test-fixtures.ts'
+import {
+  evasiveSecretUrls,
+  fakeSecrets as fake,
+  secretUrlParams,
+  sensitiveUrls,
+  unsplit,
+  urlsWithSecrets
+} from './test-fixtures.ts'
 import {
   buildCard,
   buildPrompt,
   CARD_BUDGET_BYTES,
   MAX_CARD_LINKS,
-  MAX_CARD_REFERENCES,
   MAX_CARD_URL_CHARS,
   newPromptsSince,
   parseSummaryOutput,
@@ -79,7 +85,7 @@ test('redact: every secret key, alone or in a longer name, quoted or not, whatev
     ['Coo~kie: sid=1; theme=dark', 'Coo~kie: [REDACTED]'],
     ['curl -H "Author~ization: Ba~sic YWJj" https://x.dev', 'curl -H "Author~ization: [REDACTED]" https://x.dev'],
     ['my~sql --pass~word s3c~r3t', 'my~sql --pass~word [REDACTED]'],
-    ['https://x.dev/cb?to~ken=abc,def&ok=1 next', 'https://x.dev/cb?to~ken=[REDACTED] next'],
+    ['https://x.dev/cb?to~ken=abc,def&ok=1 next', 'https://x.dev/cb?to~ken=[REDACTED]&ok=1 next'],
     ['client_sec~ret: "a quoted value cut before its end', 'client_sec~ret: "[REDACTED]'],
     ['PASS~WORD=[sec~ret]', 'PASS~WORD=[REDACTED]'],
     ['TO~KEN={raw} next', 'TO~KEN=[REDACTED] next'],
@@ -128,6 +134,58 @@ test('excerpt: secrets are masked before long text is cut, so a cut never leaves
   const excerpt = buildExcerpt({ title: 'T', firstPrompt: first, turns: [turn(1, 'user', text)] })
   assert.ok(!excerpt.includes(fake.githubToken('Q').slice(0, 5)), excerpt.slice(-200))
   assert.ok(!excerpt.includes('ZZZ'), 'a quoted value cut by the first-prompt limit is masked')
+})
+
+test('redact: signature and token values in URL queries and fragments are masked, the rest of the URL kept', () => {
+  const masked = redact(urlsWithSecrets())
+  for (const p of secretUrlParams) {
+    assert.ok(!masked.includes(p.value), `${p.name}'s value is masked`)
+    assert.ok(masked.includes(`${p.name}=[REDACTED]`), `${p.name} keeps its name`)
+  }
+  assert.ok(masked.includes('X-Amz-Algorithm=AWS4-HMAC-SHA256&'), 'a harmless parameter stays')
+  assert.ok(masked.includes('&w=640 now.') && masked.includes('&state=ok'), 'what follows a masked value stays')
+  for (const plain of [
+    'https://x.dev/search?q=token+rotation&page=2&author=kim',
+    'https://x.dev/a?keyword=k&sort=asc'
+  ]) {
+    assert.equal(redact(plain), plain, 'parameters that carry no secret stay')
+  }
+})
+
+test('excerpt: the Haiku excerpt never carries a URL signature or token value', () => {
+  const turns = urlsWithSecrets()
+    .split('\n')
+    .map((line, i) => turn(i, i % 2 ? 'assistant' : 'user', line))
+  const excerpt = buildExcerpt(
+    { title: 'T', firstPrompt: urlsWithSecrets().split('\n')[0], turns },
+    { recentTurns: 30 }
+  )
+  for (const p of secretUrlParams) assert.ok(!excerpt.includes(p.value), `${p.name}'s value stays out of the excerpt`)
+  assert.ok(excerpt.includes('[REDACTED]'))
+})
+
+test('redact: an encoded name, session, an array name and a signed URL in a redirect are masked and never listed', () => {
+  const { urls, values } = evasiveSecretUrls()
+  const masked = redact(urls.map((u) => `see ${u} now`).join('\n'))
+  values.forEach((value, i) => assert.ok(!masked.includes(value), `case ${i}: the value is masked`))
+  assert.ok(masked.includes('&w=1 now') && masked.includes('&page=2') && masked.includes('&n=1'), 'the rest stays')
+  for (const url of urls) assert.equal(isSensitiveUrl(url), true, url)
+  const excerpt = buildExcerpt({
+    title: 'T',
+    firstPrompt: urls.join(' '),
+    turns: urls.map((u, i) => turn(i, 'assistant', u))
+  })
+  for (const value of values) assert.ok(!excerpt.includes(value), 'the Haiku excerpt never carries it')
+  // One rule for names, as a server reads them.
+  for (const name of ['%73ig', '%2573ig', 'session', 'token[]', 'auth[token]', 'X-Amz-Credential', 'access_token']) {
+    assert.equal(isSecretParamName(name), true, name)
+  }
+  for (const name of ['q', 'page', 'author', 'keyword', 'redirect', 'w[]'])
+    assert.equal(isSecretParamName(name), false, name)
+  // A redirect to a plain page is a plain link.
+  const plain = 'https://example.com/login?next=https://example.com/page&w=1'
+  assert.equal(redact(plain), plain)
+  assert.equal(isSensitiveUrl(plain), false)
 })
 
 const count = (promptCount: number): PromptCursor => ({ promptCount, promptTimes: [] })
@@ -221,7 +279,12 @@ function parsed(promptCount: number): ParsedTranscript {
     updatedAt: 1,
     truncated: false,
     bytes: 0,
-    tailStart: 0
+    tailStart: 0,
+    progress: null,
+    files: [],
+    openQuestion: null,
+    failureStreak: 0,
+    activeMs: 0
   }
 }
 
@@ -337,7 +400,9 @@ test('engine: disabled or failing Haiku still shows the rule-based card with a n
   assert.equal(calls, 0)
   assert.equal(off.engine, 'rules')
   assert.match(off.notice ?? '', /off/)
-  assert.equal(off.references.length, 1)
+  assert.equal('references' in off, false, 'no PR or issue badges on the card')
+  assert.equal(off.links.length, 1)
+  assert.equal(off.stats.turnCount, 2, 'counts show with the summary off')
 
   await engine.card(source, SETTINGS)
   const failed = await engine.wait('codex:x')
@@ -374,12 +439,13 @@ test('card: every part is capped and the whole card stays under its byte budget'
           timestamp: i
         }))
       ],
-      references: Array.from({ length: 500 }, (_, i) => ({
-        kind: 'pr' as const,
-        number: i,
-        url: `https://github.com/o/r/pull/${i}${'z'.repeat(1900)}`,
-        repo: escaped
-      }))
+      progress: {
+        steps: Array.from({ length: 60 }, (_, i) => ({ text: `${escaped}${i}`, status: 'pending' as const })),
+        done: 0,
+        total: 60,
+        percent: 0,
+        updatedAt: 1
+      }
     }
   }
   const cached: CachedSummary = {
@@ -394,11 +460,73 @@ test('card: every part is capped and the whole card stays under its byte budget'
   const card = buildCard(source, cached, { pending: false, notice: huge })
   assert.ok(jsonBytes(card) <= CARD_BUDGET_BYTES, `card is ${jsonBytes(card)} bytes`)
   assert.ok(card.title.length <= 300 && (card.goal ?? '').length <= 400 && (card.notice ?? '').length <= 600)
-  assert.ok(card.links.length <= MAX_CARD_LINKS && card.references.length <= MAX_CARD_REFERENCES)
+  assert.ok(card.links.length <= MAX_CARD_LINKS)
+  assert.ok(
+    (card.progress?.steps ?? []).every((s) => s.text.length <= 200),
+    'each step is capped'
+  )
   assert.ok(
     card.links.every((l) => l.url.length <= MAX_CARD_URL_CHARS && l.label.length <= 200),
     'a URL too long is dropped, not cut'
   )
   assert.ok(!card.links.some((l) => l.url.includes(huge)))
   assert.ok(card.links.length > 0, 'what fits stays')
+})
+
+test('links: a URL holding a secret is sensitive; a plain one, or one with harmless parameters, is not', () => {
+  for (const url of Object.values(sensitiveUrls)) assert.equal(isSensitiveUrl(url), true, url)
+  assert.equal(isSensitiveUrl(`https://example.com/x?q=${fake.githubToken()}`), true, 'a token-shaped value')
+  for (const url of [
+    'https://example.com/docs',
+    'https://github.com/a/b/pull/3?w=1',
+    'https://example.com/search?q=token+rotation&page=2',
+    'https://example.com/post?author=kim#comments'
+  ])
+    assert.equal(isSensitiveUrl(url), false, url)
+})
+
+test('card: secret links are left out and the title, summary and steps are masked', () => {
+  const source = parsed(2)
+  source.links = [
+    { label: 'plain', url: 'https://example.com/ok', timestamp: 2 },
+    { label: 'callback', url: sensitiveUrls.query, timestamp: 1 },
+    { label: 'repo', url: sensitiveUrls.userinfo, timestamp: 0 }
+  ]
+  source.progress = {
+    steps: [{ text: `Rotate ${fake.githubToken()}`, status: 'pending' }],
+    done: 0,
+    total: 1,
+    percent: 0,
+    updatedAt: 1
+  }
+  const card = buildCard(
+    { key: 'claude:s', title: `Deploy with ${fake.anthropic}`, parsed: source },
+    {
+      goal: `Use ${fake.githubPat}`,
+      status: 'ok',
+      nextStep: null,
+      generatedAt: 1,
+      promptCount: 2,
+      lastPromptAt: null,
+      language: 'ko'
+    },
+    { pending: false, notice: null }
+  )
+  assert.deepEqual(
+    card.links.map((l) => l.url),
+    ['https://example.com/ok']
+  )
+  const text = JSON.stringify(card)
+  for (const secret of [fake.anthropic, fake.githubPat, fake.githubToken(), fake.urlPassword])
+    assert.ok(!text.includes(secret), 'no secret in the card')
+})
+
+test('card: a huge key and title still give a card within its budget, key kept short', () => {
+  const card = buildCard(
+    { key: `claude:${'k'.repeat(400_000)}`, title: '漢'.repeat(400_000), parsed: parsed(3) },
+    null,
+    { pending: false, notice: 'n'.repeat(400_000) }
+  )
+  assert.ok(jsonBytes(card) <= CARD_BUDGET_BYTES)
+  assert.ok(card.key.length <= 256)
 })

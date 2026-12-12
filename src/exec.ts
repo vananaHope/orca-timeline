@@ -38,7 +38,7 @@ function dedupe(dirs: readonly string[], platform: NodeJS.Platform): string[] {
   return out
 }
 
-function pathEntries(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
+export function pathEntries(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
   const sep = platform === 'win32' ? ';' : ':'
   return dedupe(
     pathKeys(env, platform).flatMap((key) => (env[key] ?? '').split(sep)),
