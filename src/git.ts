@@ -219,3 +219,47 @@ export async function sessionCommits(
     return { git: true, commits: [] }
   }
 }
+
+/**
+ * The `git log` arguments that find a pull request's squash or merge commit by its `(#n)` subject,
+ * on any branch the checkout knows (`--all`), newest first: one commit at most.
+ */
+export function mergeCommitArgs(number: number): string[] {
+  if (!Number.isInteger(number) || number < 1 || number > 9_999_999) throw new Error('bad pull request number')
+  return [
+    '-c',
+    'core.fsmonitor=false',
+    '-c',
+    'core.quotepath=off',
+    '-c',
+    'log.showSignature=false',
+    'log',
+    '--all',
+    '--no-color',
+    '--no-ext-diff',
+    '--no-textconv',
+    '--fixed-strings',
+    `--grep=(#${number})`,
+    '--max-count=1',
+    `--format=${RECORD}%H${FIELD}%h${FIELD}%ct${FIELD}%s`,
+    '--name-only'
+  ]
+}
+
+/** A pull request's merge commit in a registered checkout, or null (no readable checkout, no such commit, git failed). */
+export async function mergeCommit(
+  workspacePath: string,
+  number: number,
+  runner: GitRunner = runGit,
+  platform: NodeJS.Platform = process.platform
+): Promise<CommitRef | null> {
+  if (!isGitCheckout(workspacePath, platform)) return null
+  try {
+    if (!confirmsCheckout(await runner([...GIT_TOPLEVEL_ARGS], workspacePath), workspacePath, platform)) return null
+    const found = parseGitLog(await runner(mergeCommitArgs(number), workspacePath))[0] ?? null
+    // `--grep` matches the whole message: only a subject that names the pull request counts.
+    return found && found.subject.includes(`(#${number})`) ? found : null
+  } catch {
+    return null
+  }
+}

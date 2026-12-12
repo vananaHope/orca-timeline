@@ -51,9 +51,15 @@ function contentVersion(stat: BigIntStats): string {
 
 type CheckedImage = { real: string; identity: string; version: string; size: number; mtimeMs: number }
 
+/** Who a checked image is, exactly: device, inode, size and modification time. */
+export function fingerprint(checked: Pick<CheckedImage, 'identity' | 'version'>): string {
+  return `${checked.identity}|${checked.version}`
+}
+
 /**
  * The image at `file` when it is a plain image file reached through no link or junction (see
- * `hasUntrustedLink`), non-empty and at most `MAX_IMAGE_BYTES`.
+ * `hasUntrustedLink`), non-empty and at most `MAX_IMAGE_BYTES`. Its real path must still be the
+ * file first checked: a file swapped between the checks is refused.
  */
 export function inspectImage(file: string, platform: NodeJS.Platform = process.platform): CheckedImage | null {
   if (!imageMime(file)) return null
@@ -64,6 +70,9 @@ export function inspectImage(file: string, platform: NodeJS.Platform = process.p
     if (size === 0 || size > MAX_IMAGE_BYTES) return null
     if (hasUntrustedLink(file, platform)) return null
     const real = realpathSync.native(file)
+    const again = lstatSync(real, { bigint: true })
+    if (!again.isFile() || identity(again) !== identity(stat) || contentVersion(again) !== contentVersion(stat))
+      return null
     return { real, identity: identity(stat), version: contentVersion(stat), size, mtimeMs: Number(stat.mtimeMs) }
   } catch {
     return null
@@ -85,8 +94,43 @@ type Approved = {
 
 export type ApprovedImage = { id: string; size: number; mtimeMs: number }
 
-/** Approves images for one listing of one workspace. */
-export type ShotApprover = { approve(file: string): ApprovedImage | null }
+/**
+ * Approves images for one listing of one workspace. With `expected` (a `fingerprint`), only the
+ * very file first checked: another file, or the same one written again, is refused.
+ */
+export type ShotApprover = { approve(file: string, expected?: string): ApprovedImage | null }
+
+const UNAPPROVED = 'unapproved:'
+
+/**
+ * Checks images without approving any: shots collected with it carry no id a frame could use
+ * (`unapproved:<fingerprint>`) until `approveShots` approves the ones a filter kept.
+ */
+export function probeApprover(platform: NodeJS.Platform = process.platform): ShotApprover {
+  return {
+    approve: (file) => {
+      const checked = inspectImage(file, platform)
+      return checked
+        ? { id: `${UNAPPROVED}${fingerprint(checked)}`, size: checked.size, mtimeMs: checked.mtimeMs }
+        : null
+    }
+  }
+}
+
+/**
+ * The shots kept after filtering, approved now with `approver`, each only while it is still the
+ * file `probeApprover` checked (same device, inode, size and time): a file swapped or written
+ * again meanwhile is left out.
+ */
+export function approveShots(shots: readonly Shot[], approver: ShotApprover): Shot[] {
+  const out: Shot[] = []
+  for (const shot of shots) {
+    if (!shot.id.startsWith(UNAPPROVED)) continue
+    const approved = approver.approve(shot.path, shot.id.slice(UNAPPROVED.length))
+    if (approved) out.push({ ...shot, id: approved.id, size: approved.size })
+  }
+  return out
+}
 
 /**
  * The images the worker found, by the random ids it gave them. Frames can read only these.
@@ -141,16 +185,18 @@ export class ShotRegistry {
 
   /** An approver for one listing (`batch`) of `workspace`. */
   scope(workspace: string, batch: number = this.batch): ShotApprover {
-    return { approve: (file) => this.approve(file, workspace, batch) }
+    return { approve: (file, expected) => this.approve(file, workspace, batch, expected) }
   }
 
   /**
    * Approves an image file: its id, size and time, or null. The id stays while the file and its
    * content stay the same; a file replaced or written again at the same path gets a new one.
    */
-  approve(file: string, workspace = '', batch: number = this.batch): ApprovedImage | null {
+  approve(file: string, workspace = '', batch: number = this.batch, expected?: string): ApprovedImage | null {
     const checked = inspectImage(file, this.platform)
     if (!checked) return null
+    // Approved as the file first checked, or not at all: the id is tied to this identity and version.
+    if (expected !== undefined && fingerprint(checked) !== expected) return null
     const key = normalizePath(checked.real, this.platform)
     const knownId = this.byPath.get(key)
     const known = knownId ? this.byId.get(knownId) : undefined
@@ -329,12 +375,14 @@ function toShot(
   source: ShotSource,
   fallbackAt: number | null,
   approver: ShotApprover,
-  platform: NodeJS.Platform
+  platform: NodeJS.Platform,
+  notAfter?: number
 ): Shot | null {
   const mime = imageMime(file)
   if (!mime) return null
   const stat = approver.approve(file)
   if (!stat) return null
+  if (notAfter !== undefined && stat.mtimeMs > notAfter) return null
   const meta = readShotMeta(file, platform)
   return {
     id: stat.id,
@@ -436,7 +484,16 @@ export function collectFolderShots(
   )
 }
 
-export type DetectedImage = { path: string; at: number; source: Extract<ShotSource, 'transcript' | 'hook'> }
+/**
+ * An image an agent mentioned. `notAfter`: the file must not have changed since this time (the end
+ * of the dispatch that mentioned it): an image written again after it is that later work's, not this one's.
+ */
+export type DetectedImage = {
+  path: string
+  at: number
+  source: Extract<ShotSource, 'transcript' | 'hook'>
+  notAfter?: number
+}
 
 /** A mentioned path made absolute: `file://` decoded, `~` expanded, relative ones resolved against the workspace. */
 export function resolveMentionedPath(
@@ -473,16 +530,23 @@ export function collectDetectedShots(
   platform = process.platform
 ): Shot[] {
   const out: Shot[] = []
-  const seen = new Set<string>()
+  // A file is listed once, at its first mention that holds: a mention whose `notAfter` the file
+  // changed since does not hide a later mention of the same file.
+  const listed = new Set<string>()
+  const tried = new Set<string>()
   for (const image of images) {
     const file = resolveMentionedPath(image.path, workspacePath, home, platform)
     if (!file || !imageMime(file)) continue
     const key = normalizePath(file, platform)
-    if (seen.has(key)) continue
-    seen.add(key)
+    const attempt = `${key}\n${image.notAfter ?? ''}`
+    if (listed.has(key) || tried.has(attempt)) continue
+    tried.add(attempt)
     if (isStaticAsset(file, workspacePath, platform)) continue
-    const shot = toShot(file, image.source, image.at, approver, platform)
-    if (shot) out.push(shot)
+    const shot = toShot(file, image.source, image.at, approver, platform, image.notAfter)
+    if (shot) {
+      listed.add(key)
+      out.push(shot)
+    }
   }
   return out
 }

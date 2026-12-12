@@ -5,8 +5,9 @@
 export type Inline =
   | { kind: 'text'; text: string }
   | { kind: 'code'; text: string }
-  | { kind: 'strong'; text: string }
-  | { kind: 'em'; text: string }
+  /** `linked`: the bold or italic text held a link, whose address the text no longer shows. */
+  | { kind: 'strong'; text: string; linked?: true }
+  | { kind: 'em'; text: string; linked?: true }
   | { kind: 'link'; text: string; href: string }
 
 export type ListItem = { depth: number; marker: string; lines: Inline[][] }
@@ -20,7 +21,12 @@ export type Block =
   | { kind: 'table'; rows: Inline[][][] }
   | { kind: 'rule' }
 
-const FENCE = /^\s{0,3}(`{3,}|~{3,})\s*([\w+#.-]*)/
+/**
+ * A fence opens a code block: three or more backticks (or tildes) at the start of a line. A line
+ * that closes its own backticks again (```npm test```) is inline code, not a fence: a backtick
+ * fence's info string never holds a backtick.
+ */
+const FENCE = /^\s{0,3}(`{3,}(?!.*`)|~{3,})\s*([\w+#.-]*)/
 const HEADING = /^\s{0,3}(#{1,6})\s+(.*?)(?:\s+#+)?\s*$/
 const RULE = /^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/
 const ITEM = /^(\s*)([-*+•]|\d{1,3}[.)])\s+(.*)$/
@@ -135,12 +141,19 @@ export function parseInline(text: string): Inline[] {
     if (m[1]) push({ kind: 'code', text: m[2]!.trim() || m[2]! })
     else if (m[4] !== undefined) push({ kind: 'link', text: linkLabel(m[3]!, m[4]), href: m[4] })
     else if (m[5]) push({ kind: 'link', text: linkLabel('', m[5]), href: m[5] })
-    else if (m[6] !== undefined || m[7] !== undefined) push({ kind: 'strong', text: plainOf(m[6] ?? m[7]!) })
-    else if (m[8] !== undefined) push({ kind: 'em', text: plainOf(m[8]) })
+    else if (m[6] !== undefined || m[7] !== undefined) push(emphasis('strong', m[6] ?? m[7]!))
+    else if (m[8] !== undefined) push(emphasis('em', m[8]))
     else if (m[9]) push({ kind: 'link', text: linkLabel('', m[9]), href: m[9] })
   }
   if (at < text.length) push({ kind: 'text', text: text.slice(at) })
   return out
+}
+
+/** Bold or italic text without its inner marks, flagged when a link inside lost its address. */
+function emphasis(kind: 'strong' | 'em', inner: string): Inline {
+  const parts = parseInline(inner)
+  const linked = parts.some((p) => p.kind === 'link' || ((p.kind === 'strong' || p.kind === 'em') && p.linked))
+  return linked ? { kind, text: plainInline(parts), linked: true } : { kind, text: plainInline(parts) }
 }
 
 /** The marks inside bold or italics dropped: `**a `b`**` reads `a b`. */
@@ -186,7 +199,7 @@ export function foldedPreview(text: string): FoldedPreview {
   const lines: string[] = []
   let linked = false
   const plain = (parts: readonly Inline[]) => {
-    if (parts.some((p) => p.kind === 'link')) linked = true
+    if (parts.some((p) => p.kind === 'link' || ((p.kind === 'strong' || p.kind === 'em') && p.linked))) linked = true
     return plainInline(parts)
   }
   for (const block of blocks) {

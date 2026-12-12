@@ -15,6 +15,7 @@ import {
 import { parseCompareText, snapshotName } from './compare-editor/descriptor.ts'
 import type { Shot } from './protocol.ts'
 import {
+  approveShots,
   CHUNK_BYTES,
   collectDetectedShots,
   collectFolderShots,
@@ -23,6 +24,7 @@ import {
   inferFromFileName,
   MAX_SIDECAR_BYTES,
   mergeShots,
+  probeApprover,
   readImageChunk,
   readShotMeta,
   readSidecar,
@@ -725,4 +727,61 @@ test('compare editor: only token files of the current schema; anything else in t
     })
   )
   assert.deepEqual(parsed, { kind: 'session-timeline.compare', version: 3, token: 'A'.repeat(32) })
+})
+
+test('approval: shots collected to be filtered get no id; only the ones kept are approved, for one workspace', () => {
+  const box = sandbox()
+  try {
+    const dir = join(box.root, 'shots', 'app')
+    write(join(dir, 'kept.png'), png())
+    write(join(dir, 'dropped.png'), png())
+    const registry = new ShotRegistry()
+    const collected = collectFolderShots([dir], probeApprover())
+    assert.equal(collected.length, 2)
+    assert.equal(registry.size, 0, 'collecting approves nothing')
+    assert.ok(collected.every((s) => s.id.startsWith('unapproved:') && !registry.has(s.id)))
+    const kept = approveShots(
+      collected.filter((s) => s.fileName === 'kept.png'),
+      registry.scope('bot-home')
+    )
+    assert.equal(registry.size, 1, 'only the kept shot has an id')
+    assert.ok(registry.allowedIn(kept[0]!.id, ['bot-home']))
+    assert.ok(!registry.allowedIn(kept[0]!.id, ['another-workspace']))
+  } finally {
+    box.dispose()
+  }
+})
+
+test('approval: a shot swapped or written again after it was first checked is never approved, nor read', () => {
+  const box = sandbox()
+  try {
+    const dir = join(box.root, 'shots', 'worker')
+    const swapped = write(join(dir, 'swapped.png'), png())
+    const rewritten = write(join(dir, 'rewritten.png'), png())
+    const same = write(join(dir, 'same.png'), png())
+    const registry = new ShotRegistry()
+    const collected = collectFolderShots([dir], probeApprover())
+    assert.equal(collected.length, 3)
+    // Between the check and the approval: one file replaced by another at the same name (new
+    // inode), one written again in place (same inode, new size and time).
+    renameSync(swapped, join(dir, 'gone.bin'))
+    write(swapped, png(4))
+    writeFileSync(rewritten, Buffer.concat([readFileSync(rewritten), Buffer.alloc(16)]))
+    utimesSync(rewritten, new Date(Date.now() + 60_000), new Date(Date.now() + 60_000))
+    const approved = approveShots(collected, registry.scope('bot-home'))
+    assert.deepEqual(
+      approved.map((s) => s.fileName),
+      ['same.png'],
+      'only the file still as first checked'
+    )
+    assert.equal(registry.size, 1)
+    // A shot with no first check of its own (not from `probeApprover`) is never approved here.
+    assert.deepEqual(approveShots([{ ...approved[0]!, id: 'made-up' }], registry.scope('bot-home')), [])
+    // Read as approved; written again after approval, its read fails.
+    assert.ok(readImageChunk(registry, approved[0]!.id, 0).data.length > 0)
+    writeFileSync(same, Buffer.concat([readFileSync(same), Buffer.alloc(16)]))
+    assert.throws(() => readImageChunk(registry, approved[0]!.id, 0), /changed or not found/)
+  } finally {
+    box.dispose()
+  }
 })

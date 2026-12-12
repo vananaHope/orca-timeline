@@ -177,7 +177,7 @@ export function parseCodexEntries(
     if (isSyntheticUser(text)) return
     const clean = stripInjected(text)
     if (!clean || isSyntheticUser(clean)) return
-    if (messages.keep('user', clean, source, at)) builder.user(clean, at)
+    if (messages.keep('user', clean, source, at)) builder.user(clean, at, text)
   }
   const assistant = (text: string, source: MessageSource, at: number) => {
     if (!text.trim()) return

@@ -65,6 +65,23 @@ function noticeEnd(text: string, start: number): number {
   return line === -1 ? text.length : line
 }
 
+/**
+ * A mail's body split where Orca's own notices end: the mail (with its notices) and what follows
+ * the last of them, which Orca never writes. A body with no notice is all mail.
+ */
+function splitAfterNotices(body: string): { mail: string; after: string } {
+  let end = -1
+  MAIL_NOTICE_START_RE.lastIndex = 0
+  for (let m = MAIL_NOTICE_START_RE.exec(body); m; m = MAIL_NOTICE_START_RE.exec(body)) {
+    if (m.index < end) continue
+    end = noticeEnd(body, m.index)
+    MAIL_NOTICE_START_RE.lastIndex = end
+  }
+  if (end < 0) return { mail: body, after: '' }
+  // A closing separator line is the mail's frame, not words.
+  return { mail: body.slice(0, end), after: body.slice(end).replace(/^[ \t]*[─━—–\-=]{3,}[ \t]*$/gm, '') }
+}
+
 function stripNotices(text: string, start: RegExp = NOTICE_START_RE): string {
   let out = ''
   let from = 0
@@ -82,6 +99,33 @@ function stripNotices(text: string, start: RegExp = NOTICE_START_RE): string {
 const MAIL_HEADER_RE = /^[ \t]*[─━—–\-=]{2,}[ \t]*From:[ \t]*(.+?)[ \t]*\(([\w .:/-]+)\)[ \t]*[─━—–\-=]{2,}[ \t]*$/gm
 const MAIL_META_RE =
   /^(?:Subject|From|To|Type|Task(?:[ -]?ID)?|Dispatch(?:[ -]?ID)?|Message[ -]?ID|Thread|Outcome|Files[ -]modified|Report[ -]path)\s*:/i
+
+const PAYLOAD_RE = /\[Payload\s*:\s*\{/
+const PAYLOAD_DISPATCH_RE = /"dispatchId"\s*:\s*"(ctx_[\w-]{1,64})"/
+const PAYLOAD_TASK_RE = /"taskId"\s*:\s*"(task_[\w-]{1,64})"/
+
+/**
+ * A prompt that is one worker's `worker_done` mail and nothing else: a single mail header, no other
+ * mail after it and no words of the person before it, with the dispatch and task its own
+ * `[Payload: {…}]` names. Null for anything else, a bundle of several mails included.
+ */
+export function soloWorkerDone(text: string): { dispatchId: string | null; taskId: string | null } | null {
+  const normalized = text.replace(/\r\n?/g, '\n')
+  const headers = [...normalized.matchAll(MAIL_HEADER_RE)]
+  if (headers.length !== 1) return null
+  const header = headers[0]!
+  if (header[2]!.trim() !== 'worker_done') return null
+  if (cleanMessage(normalized.slice(0, header.index))) return null
+  const body = normalized.slice(header.index + header[0].length)
+  // Words written after the mail's payload are the person's: such a prompt is not the mail alone.
+  if (cleanMessage(splitAfterNotices(body).after)) return null
+  const at = body.search(PAYLOAD_RE)
+  const payload = at < 0 ? '' : body.slice(at, at + 8000)
+  return {
+    dispatchId: PAYLOAD_DISPATCH_RE.exec(payload)?.[1] ?? null,
+    taskId: PAYLOAD_TASK_RE.exec(payload)?.[1] ?? null
+  }
+}
 
 /** A short name for a mail sender: Orca session ids lose their prefix and keep 8 characters. */
 function senderName(raw: string): string {
@@ -103,7 +147,10 @@ export function compressAgentMail(text: string): string {
   if (before) parts.push(before)
   headers.forEach((header, i) => {
     const end = i + 1 < headers.length ? headers[i + 1]!.index : text.length
-    const body = stripNotices(text.slice(header.index + header[0].length, end), MAIL_NOTICE_START_RE)
+    // Words after the mail's last notice (`[Payload: …]`) are the person's, not the mail's: kept whole.
+    const { mail, after } = splitAfterNotices(text.slice(header.index + header[0].length, end))
+    const body = stripNotices(mail, MAIL_NOTICE_START_RE)
+    const added = stripNotices(after).trim()
     const lines = body
       .split('\n')
       .map((line) => line.trim())
@@ -112,6 +159,7 @@ export function compressAgentMail(text: string): string {
     const first = lines.find((line) => !MAIL_META_RE.test(line)) ?? ''
     const head = `✉ ${header[2]!.trim()} · ${senderName(header[1]!)}${subject ? `: ${subject}` : ''}`
     parts.push(first && first !== subject ? `${head}\n${first}` : head)
+    if (added) parts.push(added)
   })
   return parts.join('\n')
 }

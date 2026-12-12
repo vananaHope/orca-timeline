@@ -54,6 +54,15 @@ export function isInside(child: string, parent: string, platform = process.platf
   return c === p || c.startsWith(p.endsWith('/') ? p : `${p}/`)
 }
 
+/** The agent an agent name (`claude`, `Codex CLI`, `agy`, …) stands for, or null for one the Timeline cannot read. */
+export function agentKind(agent: string | null | undefined): 'claude' | 'codex' | 'antigravity' | null {
+  if (!agent) return null
+  if (/claude/i.test(agent)) return 'claude'
+  if (/codex/i.test(agent)) return 'codex'
+  if (/antigravity|^agy/i.test(agent)) return 'antigravity'
+  return null
+}
+
 /** An Orca bot home: `~/.orca/bots/<bot>` or anything inside it. */
 export function isBotPath(p: string | null | undefined): boolean {
   if (!p) return false

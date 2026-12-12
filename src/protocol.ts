@@ -20,7 +20,18 @@ export type Turn = {
   state?: 'asked' | 'waiting'
   /** Files the assistant wrote or edited during the turn, as its tools named them (at most 12). */
   files?: string[]
+  /** In a bot chat: this prompt is agent mail (a worker's `worker_done`, another bot's reply), drawn as a milestone row. */
+  mail?: MailRef
+  /**
+   * A worker's `worker_done` mail alone in its prompt (no other mail, no words of the person): the
+   * dispatch (`ctx_…`) and task (`task_…`) its payload reports on, to tell one worker's mail from another's.
+   */
+  dispatchId?: string
+  taskId?: string
 }
+
+/** One piece of Orca agent mail a bot chat received: its kind (`worker_done`, `handoff`, …), sender and subject. */
+export type MailRef = { kind: string; from: string; subject: string }
 
 export type StepStatus = 'done' | 'in_progress' | 'pending' | 'blocked'
 
@@ -77,10 +88,42 @@ export type FileDeliverable = {
   at: number
   kind: 'write' | 'edit'
   markdown: boolean
+  /** In a bot chat: the worker (`WorkerSource.id`) whose workspace holds the file; `file.open` passes it back. */
+  worker?: string | null
 }
 
 /** A commit made in the workspace while the session ran. */
-export type CommitRef = { hash: string; short: string; subject: string; at: number; files: number }
+export type CommitRef = {
+  hash: string
+  short: string
+  subject: string
+  at: number
+  files: number
+  /** In a bot chat: the worker or repository it was made in. */
+  source?: string | null
+}
+
+/** A worker a bot chat started, as the Deliverables roll-up names it. */
+export type WorkerSource = {
+  /** Opaque to the panel: the worker's dispatch id, or its work id. */
+  id: string
+  /** Its workspace name, or its title when its workspace is gone. */
+  label: string
+  agent: string | null
+  state: string | null
+  /** Its workspace is still in `workspace.list`. */
+  live: boolean
+}
+
+/** A pull request a bot chat's items or workers link, with the merge commit found in a registered repository. */
+export type PullRef = {
+  /** `https://github.com/<owner>/<repo>/pull/<n>` only. */
+  url: string
+  /** `owner/repo#n`. */
+  label: string
+  item: number | null
+  merged: CommitRef | null
+}
 
 export type Deliverables = {
   files: FileDeliverable[]
@@ -88,6 +131,9 @@ export type Deliverables = {
   links: LinkRef[]
   /** The workspace is a Git repository the worker could read. */
   git: boolean
+  /** Bot chats only: the workers rolled up and the pull requests they opened. */
+  workers?: WorkerSource[]
+  prs?: PullRef[]
 }
 
 export type LinkRef = { label: string; url: string; timestamp: number }
@@ -108,6 +154,106 @@ export type SessionInfo = {
   terminalId: string | null
   /** A local transcript was found, so the timeline can be drawn. */
   hasTranscript: boolean
+  /** In bot mode: the bot chat this session is (`orca bot chats`). */
+  chat?: ChatRef | null
+}
+
+/** One chat of a bot, as `orca bot chats` lists it. */
+export type ChatRef = { id: string; title: string; home: boolean; lastActivityAt: number }
+
+/**
+ * `workspace`: a code workspace, its coding sessions. `bot`: an Orca bot home (`~/.orca/bots/<bot>`
+ * or a folder with a `bot.json`), its chats with their workers and questions.
+ */
+export type PanelMode = 'workspace' | 'bot'
+
+/** The bot whose home is focused. */
+export type BotRef = { id: string | null; name: string; agent: AgentKind | null }
+
+/**
+ * A one-line row between a bot chat's turns: a worker it started or that finished, a pull
+ * request, an item done or waiting on the person.
+ */
+export type Milestone = {
+  id: string
+  at: number
+  kind: 'start' | 'done' | 'failed' | 'pr' | 'item' | 'ask'
+  /** `⚙ Claude 작업 시작 · #12`. */
+  label: string
+  /** The worker's report, the item's question: plain text, secrets masked. */
+  detail: string | null
+  item: number | null
+  /** The worker's agent, when a worker. */
+  agent: string | null
+  prUrl: string | null
+  /** The worker's workspace, when known; `live` while `workspace.list` still has it. */
+  workspace: { id: string | null; name: string; branch: string | null; live: boolean } | null
+  /** A worker's milestone: its dispatch and the retries of it, to match the worker's own mail. */
+  dispatchIds?: string[]
+}
+
+/** One decision of a bot's Needs you question, with its quick replies. */
+export type BotDecision = { question: string; options: QuestionOption[]; multi: boolean }
+
+/** A bot item waiting on the person (`Needs you`): its question, choices and recommendation. */
+export type BotQuestion = {
+  id: string
+  bot: string
+  item: number
+  title: string
+  /** The bot's words around the question. */
+  context: string
+  decisions: BotDecision[]
+  chatTitle: string | null
+  since: number
+  /** The question's own event: a new question on the same item has a new one. */
+  eventId: string | null
+  /** Where to answer it in Orca: the bot's home workspace, and the chat's terminal when Orca runs it. */
+  workspaceId: string | null
+  terminalId: string | null
+}
+
+/** One local bot in Bots & Workers. */
+export type BotStatusRow = {
+  name: string
+  agent: string | null
+  paused: boolean
+  openItems: number
+  needsYou: number
+  working: number
+  workspaceId: string | null
+}
+
+/** A worker a local bot started. */
+export type BotWorkerRow = {
+  id: string
+  bot: string
+  title: string
+  agent: string | null
+  state: string
+  workspaceName: string | null
+  workspaceId: string | null
+  branch: string | null
+  live: boolean
+  prUrl: string | null
+  startedAt: number | null
+}
+
+export type BotsOverview = {
+  /** The `orca` CLI answered. */
+  available: boolean
+  notice: string | null
+  bots: BotStatusRow[]
+  /** Oldest first; may hold fewer than wait (see `questionsTruncated`), each made compact. */
+  questions: BotQuestion[]
+  /** How many questions wait, all bots together, even those `questions` leaves out. */
+  questionsTotal: number
+  /** Some questions are not in `questions`: the answer's budget or the pages read ran out. */
+  questionsTruncated: boolean
+  /** The CLI had more Needs you pages than were read: `questionsTotal` is the least that wait. */
+  questionsMore: boolean
+  workers: BotWorkerRow[]
+  at: number
 }
 
 export type WorkspaceRef = {
@@ -137,6 +283,8 @@ export type Shot = {
   mime: string
   size: number
   source: ShotSource
+  /** In a bot chat: the worker workspace it came from. */
+  worker?: string | null
 }
 
 export type InfoCard = {
@@ -170,6 +318,8 @@ export type TimelineData = {
   commits: CommitRef[]
   /** What needs the person now; only in the first page. */
   attention: AttentionItem[]
+  /** Bot chats: its workers, pull requests and items as one-line rows; only in the first page. */
+  milestones?: Milestone[]
   progress: Progress | null
   stats: SessionStats | null
   userPromptCount: number
@@ -237,7 +387,13 @@ declare module 'orca' {
   interface PluginRequests {
     /** Sessions of the focused workspace, newest first, and the one to show first. */
     'sessions.list': {
-      output: { workspace: WorkspaceRef | null; sessions: SessionInfo[]; selectedKey: string | null }
+      output: {
+        workspace: WorkspaceRef | null
+        sessions: SessionInfo[]
+        selectedKey: string | null
+        mode: PanelMode
+        bot: BotRef | null
+      }
     }
     /** Turns and shots of a session of the focused workspace; `before` pages back through older turns. */
     'session.timeline': { input: { key: string; before?: number | null }; output: TimelineData }
@@ -252,8 +408,16 @@ declare module 'orca' {
     }
     /** Files the session wrote, commits made meanwhile and links it shared, for the Deliverables tab. */
     'session.deliverables': { input: { key: string }; output: Deliverables }
-    /** Opens a file the session wrote (a `FileDeliverable.path` of the focused workspace) in an Orca editor tab. */
-    'file.open': { input: { key: string; path: string }; output: { opened: boolean } }
+    /**
+     * Opens a file the session wrote (a `FileDeliverable.path` of the focused workspace) in an Orca
+     * editor tab; in a bot chat, with `worker`, a file of that worker's workspace.
+     */
+    'file.open': { input: { key: string; path: string; worker?: string | null }; output: { opened: boolean } }
+    /**
+     * Local bots (never a paired server's), their Needs you questions and their workers, read with
+     * the read-only `orca bot` commands. Nothing is ever sent for the person.
+     */
+    'bots.overview': { input: { force?: boolean }; output: BotsOverview }
     /** Every workspace with running agents. */
     'active.list': { output: { workspaces: ActiveWorkspace[] } }
     /** Shows a workspace, or focuses one terminal in it. */
@@ -277,7 +441,8 @@ declare module 'orca' {
      * editor: two shots compare, `before` alone (no `after`) is shown large.
      */
     'compare.open': {
-      input: { before: string; after?: string | null }
+      /** `key`: the session whose listing showed the shots; only shots that listing showed can be named. */
+      input: { before: string; after?: string | null; key?: string | null }
       output: { opened: boolean; path: string; relativePath: string }
     }
     /** The shot or two a compare file's token stands for; unknown tokens are refused. */
@@ -292,5 +457,7 @@ declare module 'orca' {
     'summary.updated': InfoCard
     /** A hook saw a new image. */
     'shots.changed': { count: number }
+    /** The local bots' questions or workers changed. */
+    'bots.changed': { needsYou: number; workers: number; more: boolean }
   }
 }

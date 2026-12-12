@@ -9,7 +9,7 @@ import {
   type AskedQuestion,
   type FileTouch
 } from '../activity.ts'
-import { cleanMessage, isSilentReply } from '../clean.ts'
+import { cleanMessage, isSilentReply, soloWorkerDone } from '../clean.ts'
 import {
   endsWithQuestion,
   findImagePaths,
@@ -22,6 +22,9 @@ import {
 import type { AgentKind, IssueRef, LinkRef, Progress, Turn } from '../protocol.ts'
 import { redact } from '../redact.ts'
 
+/** A dispatch a prompt handed the session, when, and the worker's own Orca session (`orca_session_id:…`). */
+export type DispatchMark = { id: string; at: number; terminal?: string }
+
 export type ParsedTranscript = {
   agent: AgentKind
   sessionId: string
@@ -33,7 +36,16 @@ export type ParsedTranscript = {
   turns: Turn[]
   links: LinkRef[]
   references: IssueRef[]
+  /**
+   * Images the session mentioned, one entry per mention time (oldest first for each path): a
+   * worker session reused for another dispatch that saves to the same path again keeps both.
+   */
   imagePaths: { path: string; at: number }[]
+  /**
+   * The Orca dispatches this session was given, from the worker preamble of its prompts
+   * (`--dispatch-id ctx_…`), oldest first: which part of a worker's transcript is which dispatch.
+   */
+  dispatches?: DispatchMark[]
   /** User prompts in the parsed range; a huge file's tail holds only its newest ones. */
   userPromptCount: number
   /** Epoch ms of each user prompt in the parsed range, oldest first (0 when unknown). */
@@ -122,8 +134,78 @@ export function parseTranscriptFile(
     title: value.title ?? head.title,
     firstPrompt: head.firstPrompt ?? value.firstPrompt,
     startedAt: head.startedAt ?? value.startedAt,
+    dispatches: [...(head.dispatches ?? []), ...(value.dispatches ?? [])]
+      .filter((d, i, all) => all.findIndex((o) => o.id === d.id && o.at === d.at) === i)
+      .sort((a, b) => a.at - b.at)
+      .slice(-MAX_DISPATCHES),
     truncated: true
   }
+}
+
+const MAX_DISPATCHES = 50
+/** Image paths a transcript keeps, and the mention times it keeps for each. */
+const MAX_IMAGES = 2000
+const MAX_IMAGE_MENTIONS = 20
+const ID = 'ctx_[\\w-]{1,64}'
+const TASK = 'task_[\\w-]{1,64}'
+/** Where Orca's worker preamble opens a prompt: its first lines, before the task. */
+const PREAMBLE_HEAD_CHARS = 600
+/** Blocks an agent injects ahead of a prompt (`<system-reminder>…</system-reminder>`). */
+const LEADING_BLOCKS_RE = /^(?:\s*<([\w-]{1,40})(?:\s[^>]*)?>[\s\S]*?<\/\1\s*>)+/
+const PREAMBLE_OPENING_RE = /^You are working inside Orca, a multi-agent IDE\. You are a dispatched worker\.$/m
+const PREAMBLE_TASK_RE = new RegExp(`^Your task ID is: (${TASK})[ \\t]*$`, 'm')
+
+/** Orca's worker preamble ends at this line; the task follows it. */
+const PREAMBLE_TASK_MARKER_RE = /^=== TASK ===[ \t]*$/m
+/** How far into a prompt the preamble's header (everything before `=== TASK ===`) may reach. */
+const PREAMBLE_HEADER_CHARS = 8000
+const PREAMBLE_SESSION_RE = /^Your Orca session ID is: (orca_session_id:[\w-]{1,100})[ \t]*$/m
+
+/** What Orca's worker preamble hands a session: its dispatch, its task, and its own Orca session (terminal). */
+export type WorkerPreamble = { dispatchId: string; taskId: string; session: string | null }
+
+/**
+ * Orca's worker preamble, when a prompt opens with it. Only its header counts, the part before
+ * the `=== TASK ===` line: the opening line at the very start of the prompt, the `Your task ID is:`
+ * line, and the `orca orchestration` command lines giving that same task and one `--dispatch-id`.
+ * The task below the header, whatever it quotes (commands, code blocks, another preamble), hands
+ * nothing; a header naming two dispatches is no preamble. Words that only mention a dispatch, a
+ * flag or an id anywhere else hand nothing.
+ */
+export function workerPreambleOf(text: string): WorkerPreamble | null {
+  const head = text
+    .replace(/^\uFEFF/, '')
+    .replace(LEADING_BLOCKS_RE, '')
+    .trimStart()
+  const opening = PREAMBLE_OPENING_RE.exec(head)
+  if (!opening || opening.index > 0) return null
+  const marker = PREAMBLE_TASK_MARKER_RE.exec(head)
+  if (!marker || marker.index > PREAMBLE_HEADER_CHARS) return null
+  const header = head.slice(0, marker.index)
+  const taskId = PREAMBLE_TASK_RE.exec(header.slice(0, PREAMBLE_HEAD_CHARS))?.[1]
+  if (!taskId) return null
+  const command = new RegExp(
+    `^[ \\t]*orca orchestration [a-z-]+ .*--task-id ${taskId} --dispatch-id (${ID})(?=[ \\t]|$)`,
+    'gm'
+  )
+  const ids = new Set([...header.matchAll(command)].map((m) => m[1]!))
+  if (ids.size !== 1) return null
+  const session = PREAMBLE_SESSION_RE.exec(header.slice(0, PREAMBLE_HEAD_CHARS))?.[1] ?? null
+  return { dispatchId: [...ids][0]!, taskId, session }
+}
+
+/** The dispatch Orca's worker preamble hands a session (see `workerPreambleOf`), or none. */
+export function preambleDispatchIds(text: string): string[] {
+  const preamble = workerPreambleOf(text)
+  return preamble ? [preamble.dispatchId] : []
+}
+
+/** The dispatch an agent mail's `[Payload: {…}]` reports on, or null. */
+export function payloadDispatchId(text: string): string | null {
+  const at = text.search(/\[Payload\s*:\s*\{/)
+  if (at < 0) return null
+  const m = new RegExp(`"dispatchId"\\s*:\\s*"(${ID})"`).exec(text.slice(at, at + 8000))
+  return m ? m[1]! : null
 }
 
 export function parseJsonlText(text: string): Record<string, unknown>[] {
@@ -189,7 +271,8 @@ export class TurnBuilder {
   private readonly idCounts = new Map<string, number>()
   private readonly links = new LinkCollector()
   private readonly refs: IssueRef[] = []
-  private readonly images = new Map<string, number>()
+  /** Each mentioned image path with the times it was mentioned, oldest first. */
+  private readonly images = new Map<string, number[]>()
   private current: (Turn & { texts: string[]; moreTools: number }) | null = null
   private readonly progress = new ProgressTracker()
   private readonly files = new Map<string, FileTouch & { at: number }>()
@@ -210,6 +293,7 @@ export class TurnBuilder {
   userPromptCount = 0
   readonly promptTimes: number[] = []
   firstPrompt: string | null = null
+  readonly dispatches: DispatchMark[] = []
   startedAt: number | null = null
   updatedAt: number | null = null
 
@@ -258,7 +342,8 @@ export class TurnBuilder {
     this.openQuestionCall = null
   }
 
-  user(text: string, at: number) {
+  /** A prompt: `text` as the parser cleaned it; `raw` as recorded, for the dispatch ids cleaning removes. */
+  user(text: string, at: number, raw: string = text) {
     // Injected blocks, Orca notices and mail boilerplate go: a turn of nothing else is no turn.
     const clean = cleanMessage(text)
     if (!clean) return
@@ -268,6 +353,19 @@ export class TurnBuilder {
     this.userPromptCount += 1
     this.promptTimes.push(at)
     if (this.firstPrompt === null) this.firstPrompt = preview(redact(clean), 2000)
+    // Only a prompt that is one worker's `worker_done` mail alone reports on a dispatch.
+    const solo = soloWorkerDone(raw)
+    const mailDispatch = solo?.dispatchId ?? null
+    if (!solo) {
+      const preamble = workerPreambleOf(raw)
+      if (preamble && this.dispatches.length < MAX_DISPATCHES) {
+        this.dispatches.push({
+          id: preamble.dispatchId,
+          at,
+          ...(preamble.session ? { terminal: preamble.session } : {})
+        })
+      }
+    }
     this.scan(clean, at)
     this.current = {
       id: this.nextId('user', at),
@@ -277,7 +375,8 @@ export class TurnBuilder {
       text: '',
       tools: [],
       texts: [clean],
-      moreTools: 0
+      moreTools: 0,
+      ...(mailDispatch ? { dispatchId: mailDispatch, ...(solo?.taskId ? { taskId: solo.taskId } : {}) } : {})
     }
     this.flush()
   }
@@ -417,17 +516,33 @@ export class TurnBuilder {
   toolText(text: string, at: number) {
     if (!text) return
     this.touch(at)
-    for (const path of findImagePaths(text)) if (!this.images.has(path)) this.images.set(path, at)
+    for (const path of findImagePaths(text)) this.noteImage(path, at)
     for (const ref of findReferences(text)) if (ref.url) this.refs.push(ref)
     for (const m of text.matchAll(/\bhttps?:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(?:pull|issues)\/\d+\b/gi)) {
       this.links.add(m[0], at)
     }
   }
 
+  /**
+   * One mention of an image: kept with its time, not only the first, so each dispatch of a reused
+   * session finds its own. At most `MAX_IMAGE_MENTIONS` times a path (the newest replaces the last
+   * when full) and `MAX_IMAGES` paths.
+   */
+  private noteImage(path: string, at: number) {
+    const times = this.images.get(path)
+    if (!times) {
+      if (this.images.size < MAX_IMAGES) this.images.set(path, [at])
+      return
+    }
+    if (times.includes(at)) return
+    if (times.length < MAX_IMAGE_MENTIONS) times.push(at)
+    else times[times.length - 1] = Math.max(times[times.length - 1]!, at)
+  }
+
   private scan(text: string, at: number) {
     this.links.add(text, at)
     this.refs.push(...findReferences(text))
-    for (const path of findImagePaths(text)) if (!this.images.has(path)) this.images.set(path, at)
+    for (const path of findImagePaths(text)) this.noteImage(path, at)
   }
 
   finish(base: {
@@ -456,7 +571,8 @@ export class TurnBuilder {
       turns: this.turns,
       links: this.links.list(),
       references: mergeReferences(this.refs),
-      imagePaths: [...this.images].map(([path, at]) => ({ path, at })),
+      imagePaths: [...this.images].flatMap(([path, times]) => times.map((at) => ({ path, at }))),
+      dispatches: this.dispatches,
       userPromptCount: this.userPromptCount,
       promptTimes: this.promptTimes,
       startedAt: this.startedAt,

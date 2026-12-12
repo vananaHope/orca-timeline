@@ -5,7 +5,8 @@ import { findAntigravityTranscripts, parseAntigravityFile } from './parsers/anti
 import type { ParsedTranscript } from './parsers/builder.ts'
 import { findClaudeTranscripts, parseClaudeFile, type TranscriptFile } from './parsers/claude.ts'
 import { findCodexTranscripts, parseCodexFile, readCodexTitles } from './parsers/codex.ts'
-import { botRoot, isBotPath, type LocalEnv } from './paths.ts'
+import { botHomeOf, matchChats, type BotHome, type CliChat, type TranscriptTail } from './bots.ts'
+import { agentKind, botRoot, isBotPath, type LocalEnv } from './paths.ts'
 import type { ActiveWorkspace, AgentKind, AgentState, SessionInfo, WorkspaceRef } from './protocol.ts'
 
 type WorkerHost = HostApi<'worker'>
@@ -28,13 +29,7 @@ type LiveAgent = {
   sessionId?: string | null
 }
 
-export function agentKind(agent: string | null | undefined): AgentKind | null {
-  if (!agent) return null
-  if (/claude/i.test(agent)) return 'claude'
-  if (/codex/i.test(agent)) return 'codex'
-  if (/antigravity|^agy/i.test(agent)) return 'antigravity'
-  return null
-}
+export { agentKind }
 
 /** A session key (`agent:id`) longer than this is no session the worker knows: requests naming one are refused. */
 export const MAX_SESSION_KEY_CHARS = 256
@@ -102,9 +97,66 @@ export type SessionTrackerDeps = {
   host: WorkerHost
   env: LocalEnv
   log?: (message: string) => void
+  /** A bot's open chats (`orca bot chats`), or null when the CLI cannot tell; `fresh` reads past every cache. */
+  botChats?: (home: BotHome, fresh?: boolean) => Promise<CliChat[] | null>
 }
 
-export type FocusedWorkspace = { ref: WorkspaceRef; contextId: string | null }
+/** Transcripts read to match bot chats, newest first: older ones are matched by time alone. */
+const MATCHED_TRANSCRIPTS = 15
+
+/**
+ * A bot home's sessions as its chats: each chat with the session it is (titled as the chat, or a
+ * session of its own when no local transcript is it yet), newest first, then the sessions no chat
+ * claimed. Pure.
+ */
+export function chatSessions(
+  sessions: readonly SessionInfo[],
+  chats: readonly CliChat[],
+  matched: ReadonlyMap<string, string>,
+  agent: AgentKind
+): SessionInfo[] {
+  const byKey = new Map(sessions.map((s) => [s.key, s]))
+  const claimed = new Set<string>()
+  const out: SessionInfo[] = []
+  for (const chat of chats) {
+    const ref = { id: chat.id, title: chat.title, home: chat.home, lastActivityAt: chat.lastActivityAt }
+    const key = matched.get(chat.id)
+    const session = key ? byKey.get(key) : undefined
+    if (session) {
+      claimed.add(session.key)
+      out.push({
+        ...session,
+        title: sessionTitle(chat.title) || session.title,
+        updatedAt: Math.max(session.updatedAt, chat.lastActivityAt),
+        chat: ref
+      })
+      continue
+    }
+    const sessionId = `chat-${chat.id}`
+    out.push({
+      key: sessionKey(agent, sessionId),
+      agent,
+      sessionId,
+      title: sessionTitle(chat.title),
+      createdAt: null,
+      updatedAt: chat.lastActivityAt,
+      running: false,
+      state: null,
+      terminalId: null,
+      hasTranscript: false,
+      chat: ref
+    })
+  }
+  return [...out, ...sessions.filter((s) => !claimed.has(s.key))]
+}
+
+/** `hostId`: where Orca says the workspace lives (`local`, or a paired host); null when not listed. */
+export type FocusedWorkspace = { ref: WorkspaceRef; contextId: string | null; hostId?: string | null }
+
+/** A workspace on this computer: no host, or Orca's `local`. */
+export function isLocalHost(hostId: string | null | undefined): boolean {
+  return !hostId || hostId === 'local'
+}
 
 export class SessionTracker {
   private readonly deps: SessionTrackerDeps
@@ -145,6 +197,7 @@ export class SessionTracker {
     const row = matchWorkspace(context, await this.workspaceRows())
     return {
       contextId: context.workspaceId ?? null,
+      hostId: row ? (row.hostId ?? null) : null,
       ref: {
         id: row?.id ?? null,
         name: row?.name ?? context.displayName,
@@ -198,14 +251,18 @@ export class SessionTracker {
     const focused = focusedNow === undefined ? await this.focusedWorkspace() : focusedNow
     if (!focused) return false
     const workspace = SessionTracker.workspaceKey(focused)
-    // `fresh`: the sessions are listed again, so a session gone since the last listing no longer counts.
+    // `fresh`: the sessions are listed again, the bot's chats read again from the CLI past its cache,
+    // so a session or chat gone since the last listing no longer counts.
     if (!options.fresh && this.listed?.workspace === workspace && this.listed.keys.has(key)) return true
-    const { sessions } = await this.listSessions(focused)
+    const { sessions } = await this.listSessions(focused, { fresh: options.fresh === true })
     return sessions.some((s) => s.key === key)
   }
 
   /** The focused workspace's sessions, sorted, with the one to show first. */
-  async listSessions(focusedNow?: FocusedWorkspace | null): Promise<{
+  async listSessions(
+    focusedNow?: FocusedWorkspace | null,
+    options: { fresh?: boolean } = {}
+  ): Promise<{
     workspace: WorkspaceRef | null
     sessions: SessionInfo[]
     selectedKey: string | null
@@ -306,16 +363,70 @@ export class SessionTracker {
 
     // Bot isolation, once more: a bot home's sessions show only in that bot home.
     const workspaceBot = botRoot(ref.path)
-    const list = sortSessions(
+    let list = sortSessions(
       [...sessions.values()].filter((s) => {
         const t = this.transcripts.get(s.key)
         const cwd = t?.workspaces?.[0]
         return !cwd || botRoot(cwd) === workspaceBot
       })
     ).map((s) => ({ ...s, title: sessionTitle(s.title) || `${s.agent} ${s.sessionId.slice(0, 8)}` }))
+    // A bot home on a paired host is not this computer's: its chats are never read.
+    if (isLocalHost(focused.hostId)) list = await this.withChats(ref, list, options.fresh === true)
     for (const s of list) this.sessionInfo.set(s.key, s)
     this.listed = { workspace: SessionTracker.workspaceKey(focused), keys: new Set(list.map((s) => s.key)) }
     return { workspace: ref, sessions: list, selectedKey: list[0]?.key ?? null }
+  }
+
+  /** In a bot home: its chats in place of its sessions, each matched to its transcript. */
+  private async withChats(ref: WorkspaceRef, list: SessionInfo[], fresh: boolean): Promise<SessionInfo[]> {
+    const home = this.deps.botChats ? botHomeOf(ref.path, this.deps.env.platform) : null
+    if (!home || !this.deps.botChats) return list
+    let chats: CliChat[] | null = null
+    try {
+      chats = await this.deps.botChats(home, fresh)
+    } catch (error) {
+      this.deps.log?.(`bot chats failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    if (!chats?.length) return list
+    const readable = new Set(
+      list
+        .filter((s) => s.hasTranscript)
+        .slice(0, MATCHED_TRANSCRIPTS)
+        .map((s) => s.key)
+    )
+    const tailOf = (key: string): TranscriptTail | null => {
+      if (!readable.has(key)) return null
+      const parsed = this.transcript(key)
+      if (!parsed) return null
+      const last = (role: 'user' | 'assistant') =>
+        [...parsed.turns].reverse().find((t) => t.role === role)?.text ?? null
+      return { lastUser: last('user'), lastAssistant: last('assistant'), updatedAt: parsed.updatedAt ?? 0 }
+    }
+    const agent = home.agent ?? list[0]?.agent ?? 'claude'
+    return chatSessions(list, chats, matchChats(chats, list, tailOf), agent)
+  }
+
+  /**
+   * The newest `limit` transcripts recorded in a folder (a bot worker's workspace), parsed. They do
+   * not join any listing: no request can name them as a session of the focused workspace.
+   */
+  folderTranscripts(folder: string, limit = 3): ParsedTranscript[] {
+    const refs = this.localTranscripts(folder)
+      .sort((a, b) => b.mtime - a.mtime)
+      .slice(0, limit)
+    const out: ParsedTranscript[] = []
+    for (const ref of refs) {
+      const key = `worker|${sessionKey(ref.agent, ref.sessionId)}`
+      this.transcripts.set(key, ref)
+      const parsed = this.transcript(key)
+      if (parsed) out.push(parsed)
+    }
+    return out
+  }
+
+  /** The bot chat a listed session is, when the focused workspace is a bot home. */
+  chat(key: string): SessionInfo['chat'] {
+    return this.sessionInfo.get(key)?.chat ?? null
   }
 
   info(key: string): SessionInfo | null {

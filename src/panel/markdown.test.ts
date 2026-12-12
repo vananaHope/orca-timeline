@@ -1,5 +1,5 @@
 import { assert, test } from 'orca/testing'
-import { linkLabel, parseBlocks, parseInline, previewText } from './markdown'
+import { foldedPreview, linkLabel, parseBlocks, parseInline, previewText } from './markdown'
 
 test('markdown: headings, paragraphs, lists, code and quotes become separate blocks', () => {
   const blocks = parseBlocks(
@@ -130,4 +130,34 @@ test('preview: the marks are gone, one line per paragraph line or item, blank li
   assert.equal(previewText('```\nonly code\n```'), 'only code', 'only code: the code is the preview')
   assert.equal(previewText('plain words'), 'plain words')
   assert.equal(previewText('| a | b |\n|--|--|\n| 1 | 2 |'), 'a · b\n1 · 2')
+})
+
+test('markdown: ```code``` on one line is inline code, not the start of a code block', () => {
+  assert.deepEqual(
+    parseBlocks('Run ```npm test``` first.\nThen ship.').map((b) => b.kind),
+    ['paragraph']
+  )
+  assert.deepEqual(parseBlocks('```npm run check```'), [
+    { kind: 'paragraph', lines: [[{ kind: 'code', text: 'npm run check' }]] }
+  ])
+  assert.deepEqual(
+    parseBlocks('```ts\nconst a = 1\n```\nafter').map((b) => b.kind),
+    ['code', 'paragraph'],
+    'a real fence still opens a block'
+  )
+  assert.deepEqual(
+    parseBlocks('````\n```inner```\n````').map((b) => b.kind === 'code' && b.text),
+    ['```inner```'],
+    'a longer fence holds inline backticks'
+  )
+  assert.equal(foldedPreview('```npm test``` passes').text, 'npm test passes')
+})
+
+test('preview: a link inside bold or italics keeps the turn openable', () => {
+  const bold = foldedPreview('See **the [guide](https://docs.example/guide)** now')
+  assert.deepEqual(bold, { text: 'See the guide now', more: true })
+  const italic = foldedPreview('*read [notes](file:///C:/r/notes.md)*')
+  assert.deepEqual(italic, { text: 'read notes', more: true })
+  assert.deepEqual(foldedPreview('**plain bold**'), { text: 'plain bold', more: false })
+  assert.deepEqual(parseInline('**[a](https://x.dev)**'), [{ kind: 'strong', text: 'a', linked: true }])
 })
