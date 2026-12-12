@@ -18,11 +18,12 @@ import {
   type CliWork,
   type WorkerPlace
 } from './bots.ts'
+import { pageForward } from './budget.ts'
 import { CommandError } from './exec.ts'
-import type { OrcaReader } from './orca-cli.ts'
+import { cliNotice, type OrcaReader } from './orca-cli.ts'
 import { isBotPath, normalizePath, pathApi } from './paths.ts'
-import type { BotQuestion, BotsOverview, BotStatusRow, BotWorkerRow, WorkerSource } from './protocol.ts'
-import type { WorkspaceListRow } from './sessions.ts'
+import type { BotDecision, BotQuestion, BotsOverview, BotStatusRow, BotWorkerRow, WorkerSource } from './protocol.ts'
+import { isLocalHost, type WorkspaceListRow } from './sessions.ts'
 
 /** Bots read at once for the overview: each costs two `orca` runs. */
 const OVERVIEW_CONCURRENCY = 3
@@ -137,8 +138,14 @@ export class BotCenter {
 
   /** Every Needs you item of a bot, page after page (`--cursor`), up to `MAX_NEEDS_YOU_PAGES` pages. */
   async needsYou(home: Pick<BotHome, 'id' | 'name'>, fresh = false): Promise<CliItem[]> {
+    return (await this.needsYouPages(home, fresh)).items
+  }
+
+  /** `needsYou`, and whether the CLI still had pages after the last one read (`more`). */
+  async needsYouPages(home: Pick<BotHome, 'id' | 'name'>, fresh = false): Promise<{ items: CliItem[]; more: boolean }> {
     const out: CliItem[] = []
     let cursor: string | null = null
+    let more = false
     for (let page = 0; page < MAX_NEEDS_YOU_PAGES; page++) {
       const result = await this.deps.cli.read(
         ['bot', 'item', 'list'],
@@ -152,10 +159,12 @@ export class BotCenter {
       )
       out.push(...parseItems(result).filter((i) => i.status === 'needs_you'))
       const next = nextCursor(result)
+      more = false
       if (!next || next === cursor) break
       cursor = next
+      more = true
     }
-    return out.filter((item, i, all) => all.findIndex((o) => o.number === item.number) === i)
+    return { items: out.filter((item, i, all) => all.findIndex((o) => o.number === item.number) === i), more }
   }
 
   /**
@@ -253,14 +262,25 @@ export class BotCenter {
     try {
       bots = parseBotList(await this.deps.cli.read(['bot', 'list'], {}, fresh)).slice(0, MAX_BOTS)
     } catch (error) {
-      const notice = error instanceof Error ? error.message : String(error)
-      return { available: false, notice, bots: [], questions: [], workers: [], at }
+      // A fixed sentence: never the CLI's own output, a path or an argument.
+      return {
+        available: false,
+        notice: cliNotice(error),
+        bots: [],
+        questions: [],
+        questionsTotal: 0,
+        questionsTruncated: false,
+        questionsMore: false,
+        workers: [],
+        at
+      }
     }
     const rows = await this.deps.rows()
-    // Each bot's home in Orca's sidebar, by the id (or name) in its `bot.json`.
+    // Each bot's home in Orca's sidebar, by the id (or name) in its `bot.json`: only a home on
+    // this computer, never a paired host's folder that only looks like one.
     const homes = new Map<string, WorkspaceListRow>()
     for (const row of rows) {
-      if (!row.path || !isBotPath(row.path)) continue
+      if (!isLocalHost(row.hostId) || !row.path || !isBotPath(row.path)) continue
       const home = readBotJson(row.path, this.deps.platform)
       if (home?.id) homes.set(`id:${home.id}`, row)
       if (home?.name) homes.set(`name:${home.name}`, row)
@@ -269,6 +289,7 @@ export class BotCenter {
     const questions: BotQuestion[] = []
     const workers: BotWorkerRow[] = []
     let failed = 0
+    let moreQuestions = false
     const queue = [...bots]
     const runOne = async () => {
       for (let bot = queue.shift(); bot; bot = queue.shift()) {
@@ -287,7 +308,12 @@ export class BotCenter {
             .then(parseItems)
             .catch(failure([] as CliItem[])),
           // Read apart, every page: the open list holds only the newest 50 items.
-          this.needsYou(selector, fresh).catch(failure([] as CliItem[])),
+          this.needsYouPages(selector, fresh)
+            .then(({ items: found, more }) => {
+              if (more) moreQuestions = true
+              return found
+            })
+            .catch(failure([] as CliItem[])),
           this.work(selector, fresh).catch(() => [] as CliWork[])
         ])
         if (readFailed) failed += 1
@@ -342,9 +368,61 @@ export class BotCenter {
       notice: failed ? `Could not read the items of ${failed} bot${failed > 1 ? 's' : ''}` : null,
       bots: statuses,
       questions,
+      questionsTotal: questions.length,
+      questionsTruncated: moreQuestions,
+      questionsMore: moreQuestions,
       workers,
       at
     }
+  }
+}
+
+/** One question as the overview sends it: its words cut short, a few decisions and choices. */
+const QUESTION_CONTEXT_CHARS = 1500
+const QUESTION_TEXT_CHARS = 300
+const MAX_DECISIONS = 6
+const MAX_OPTIONS = 8
+/** Questions take this much of an overview answer, oldest first; workers the rest. */
+export const QUESTIONS_BUDGET_BYTES = 320 * 1024
+const MAX_OVERVIEW_WORKERS = 200
+
+function cut(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text
+}
+
+/** A question made compact for the overview answer. */
+export function compactQuestion(q: BotQuestion): BotQuestion {
+  const decision = (d: BotDecision): BotDecision => ({
+    question: cut(d.question, QUESTION_TEXT_CHARS),
+    multi: d.multi,
+    options: d.options.slice(0, MAX_OPTIONS).map((o) => ({
+      label: cut(o.label, QUESTION_TEXT_CHARS),
+      description: o.description === null ? null : cut(o.description, QUESTION_TEXT_CHARS),
+      recommended: o.recommended
+    }))
+  })
+  return {
+    ...q,
+    title: cut(q.title, QUESTION_TEXT_CHARS),
+    context: cut(q.context, QUESTION_CONTEXT_CHARS),
+    decisions: q.decisions.slice(0, MAX_DECISIONS).map(decision)
+  }
+}
+
+/**
+ * The overview as one answer: questions compact and oldest first within `QUESTIONS_BUDGET_BYTES`,
+ * never dropped in silence: `questionsTotal` keeps how many wait and `questionsTruncated` says
+ * some are not in `questions`. Pure.
+ */
+export function fitOverview(overview: BotsOverview, budget = QUESTIONS_BUDGET_BYTES): BotsOverview {
+  const compact = overview.questions.map(compactQuestion)
+  const { page } = pageForward(compact, 0, budget)
+  return {
+    ...overview,
+    questions: page,
+    questionsTotal: Math.max(overview.questionsTotal, overview.questions.length),
+    questionsTruncated: overview.questionsTruncated || page.length < compact.length,
+    workers: overview.workers.slice(0, MAX_OVERVIEW_WORKERS)
   }
 }
 
@@ -356,7 +434,8 @@ export class BotCenter {
 export function botsSignature(overview: BotsOverview | null): string | null {
   if (!overview?.available) return null
   return JSON.stringify({
-    needsYou: overview.questions.length,
+    needsYou: overview.questionsTotal,
+    truncated: overview.questionsTruncated,
     workers: liveWorkers(overview),
     questions: overview.questions.map((q) => [q.bot, q.item, q.eventId, q.since])
   })

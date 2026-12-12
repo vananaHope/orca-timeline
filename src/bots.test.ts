@@ -29,14 +29,18 @@ import {
   T0,
   WORK_CHAT,
   WORKER_DISPATCH,
+  WORKER_TASK,
+  workerPreamble,
   cliEnvelope,
   fakeSecrets,
   write,
   writeBotHome
 } from './test-fixtures.ts'
 import { OrcaReader } from './orca-cli.ts'
-import { BotCenter, botsSignature } from './rollup.ts'
-import { payloadDispatchId, preambleDispatchIds } from './parsers/builder.ts'
+import { BotCenter, botsSignature, fitOverview, QUESTIONS_BUDGET_BYTES } from './rollup.ts'
+import { jsonBytes } from './budget.ts'
+import { payloadDispatchId, preambleDispatchIds, TurnBuilder } from './parsers/builder.ts'
+import { soloWorkerDone } from './clean.ts'
 import type { BotsOverview } from './protocol.ts'
 
 async function cli(args: string[], needsYou = false) {
@@ -368,10 +372,10 @@ test('bots: every field shown of a bot, chat, item, question, worker or report i
 })
 
 test('bots: a worker preamble hands a session its dispatch; agent mail names the dispatch it reports on', () => {
+  assert.deepEqual(preambleDispatchIds(workerPreamble('Do it.', WORKER_DISPATCH)), [WORKER_DISPATCH])
+  // Injected blocks ahead of the preamble do not hide it.
   assert.deepEqual(
-    preambleDispatchIds(
-      `Do it.\norca orchestration send --task-id task_1 --dispatch-id ${WORKER_DISPATCH} --outcome x`
-    ),
+    preambleDispatchIds(`<system-reminder>x</system-reminder>\n${workerPreamble('Do it.', WORKER_DISPATCH)}`),
     [WORKER_DISPATCH]
   )
   assert.deepEqual(preambleDispatchIds('no dispatch here, ctx_mentioned only'), [])
@@ -381,6 +385,73 @@ test('bots: a worker preamble hands a session its dispatch; agent mail names the
   )
   assert.equal(payloadDispatchId(`"dispatchId":"${WORKER_DISPATCH}" without a payload`), null)
   assert.equal(payloadDispatchId('[Payload: {"dispatchId":"not-a-dispatch"}]'), null)
+})
+
+test('bots: words that only mention a dispatch never make one; only Orca’s own preamble does', () => {
+  const ordinary = [
+    // A person quoting the command in a plain prompt.
+    `Please rerun: orca orchestration send --task-id ${WORKER_TASK} --dispatch-id ${WORKER_DISPATCH} --outcome x`,
+    // The flag and id in running text.
+    `the flag --dispatch-id ${WORKER_DISPATCH} looks wrong`,
+    // The preamble quoted inside a prompt, not opening it.
+    `Look at what the worker got:\n${workerPreamble('Do it.', WORKER_DISPATCH)}`,
+    // The opening line, but no task line of its own.
+    `You are working inside Orca, a multi-agent IDE. You are a dispatched worker.\norca orchestration send --task-id ${WORKER_TASK} --dispatch-id ${WORKER_DISPATCH}`,
+    // A command naming another task than the preamble's.
+    workerPreamble('Do it.', WORKER_DISPATCH).replace(
+      `--task-id ${WORKER_TASK} --dispatch`,
+      '--task-id task_0000000000ff --dispatch'
+    )
+  ]
+  for (const text of ordinary) {
+    const found = preambleDispatchIds(text)
+    assert.ok(
+      found.length === 0 || (text.includes('task_0000000000ff') && found.length === 1),
+      `${text.slice(0, 60)} → ${found.join(',')}`
+    )
+  }
+  assert.deepEqual(preambleDispatchIds(ordinary[0]!), [])
+  assert.deepEqual(preambleDispatchIds(ordinary[1]!), [])
+  assert.deepEqual(preambleDispatchIds(ordinary[2]!), [])
+  assert.deepEqual(preambleDispatchIds(ordinary[3]!), [])
+  // Only the worker_done line still names the preamble's own task: the escalation line was changed.
+  assert.deepEqual(preambleDispatchIds(ordinary[4]!), [WORKER_DISPATCH])
+
+  // Through the builder: an ordinary prompt adds no dispatch; the preamble does.
+  const b = new TurnBuilder('claude')
+  b.user(ordinary[0]!, T0)
+  b.user(ordinary[2]!, T0 + 1000)
+  assert.deepEqual(b.dispatches, [])
+  b.user(workerPreamble('Do it.', WORKER_DISPATCH), T0 + 2000)
+  assert.deepEqual(b.dispatches, [{ id: WORKER_DISPATCH, at: T0 + 2000 }])
+})
+
+test('bots: only a worker_done mail alone in its prompt carries its dispatch', () => {
+  const header = (from: string, kind: string) => `──── From: ${from} (${kind}) ────`
+  const payload = `[Payload: {"dispatchId":"${WORKER_DISPATCH}","taskId":"${WORKER_TASK}","outcome":"succeeded"}]`
+  const one = [
+    header('orca_session_id:11111111-2222-4333-8444-555555555555', 'worker_done'),
+    'Subject: Done',
+    'Built it.',
+    payload
+  ].join('\n')
+  assert.deepEqual(soloWorkerDone(one), { dispatchId: WORKER_DISPATCH, taskId: WORKER_TASK })
+  assert.deepEqual(soloWorkerDone(`<system-reminder>x</system-reminder>\n${one}`), {
+    dispatchId: WORKER_DISPATCH,
+    taskId: WORKER_TASK
+  })
+  // Several mails in one prompt, the person's words first, or another kind of mail: none.
+  const two = `${one}\n${header('bot:Reviewer Bot', 'handoff')}\nSubject: Merged\nMerged it.`
+  assert.equal(soloWorkerDone(two), null)
+  assert.equal(soloWorkerDone(`Before you read this:\n${one}`), null)
+  assert.equal(soloWorkerDone(one.replace('(worker_done)', '(status)')), null)
+
+  const b = new TurnBuilder('claude')
+  b.user(two, T0)
+  b.user(one, T0 + 1000)
+  assert.equal(b.turns[0]!.dispatchId, undefined, 'a bundle names no dispatch')
+  assert.equal(b.turns[1]!.dispatchId, WORKER_DISPATCH)
+  assert.equal(b.turns[1]!.taskId, WORKER_TASK)
 })
 
 test('bots: Needs you questions are read page after page, so an old one is never hidden behind newer items', async () => {
@@ -418,6 +489,9 @@ test('bots: a question replaced by another with the same count still changes wha
     notice: null,
     bots: [],
     workers: [],
+    questionsTotal: 1,
+    questionsTruncated: false,
+    questionsMore: false,
     at: 0,
     questions: [
       {
@@ -440,4 +514,56 @@ test('bots: a question replaced by another with the same count still changes wha
   assert.notEqual(first, botsSignature(overview('e1', T0 + 1)), 'the item changed')
   assert.equal(first, botsSignature(overview('e1', T0)))
   assert.equal(botsSignature(null), null)
+})
+
+test('bots: an overview of many questions is fitted compact and oldest first, its total and cut kept', () => {
+  const question = (i: number) => ({
+    id: `Helper Bot#${i}`,
+    bot: 'Helper Bot',
+    item: i,
+    title: `T${i} ${'t'.repeat(800)}`,
+    context: 'c'.repeat(4000),
+    decisions: Array.from({ length: 9 }, (_, d) => ({
+      question: `Q${d}`,
+      multi: false,
+      options: Array.from({ length: 12 }, (_, o) => ({
+        label: `O${o}`,
+        description: 'd'.repeat(1000),
+        recommended: false
+      }))
+    })),
+    chatTitle: null,
+    since: T0 + i,
+    eventId: `e${i}`,
+    workspaceId: null,
+    terminalId: null
+  })
+  const overview: BotsOverview = {
+    available: true,
+    notice: null,
+    bots: [],
+    questions: Array.from({ length: 100 }, (_, i) => question(i)),
+    questionsTotal: 100,
+    questionsTruncated: false,
+    questionsMore: false,
+    workers: [],
+    at: T0
+  }
+  const fitted = fitOverview(overview)
+  assert.ok(jsonBytes(fitted.questions) <= QUESTIONS_BUDGET_BYTES)
+  assert.equal(fitted.questionsTotal, 100)
+  assert.ok(fitted.questions.length < 100)
+  assert.equal(fitted.questionsTruncated, true, 'the cut is said')
+  assert.deepEqual(
+    fitted.questions.map((q) => q.item),
+    Array.from({ length: fitted.questions.length }, (_, i) => i),
+    'the oldest come first'
+  )
+  const q0 = fitted.questions[0]!
+  assert.ok(q0.context.length <= 1500 && q0.title.length <= 300)
+  assert.ok(q0.decisions.length <= 6 && q0.decisions.every((d) => d.options.length <= 8))
+  // A few questions fit whole: nothing is cut, nothing is said.
+  const few = fitOverview({ ...overview, questions: overview.questions.slice(0, 3), questionsTotal: 3 })
+  assert.equal(few.questions.length, 3)
+  assert.equal(few.questionsTruncated, false)
 })

@@ -10,18 +10,20 @@ export type StatusBarState = { text: string; tone: StatusBarTone; tooltip: strin
  */
 export function statusBarState(
   agents: readonly { state: AgentState }[],
-  bots: { needsYou: number; workers: number } | null = null
+  bots: { needsYou: number; workers: number; more?: boolean } | null = null
 ): StatusBarState {
   // A local bot's Needs you items come first: they wait on the person until answered in Orca.
+  // `more`: the CLI had more than were read, so the count is at least this many (`500+`).
   if (bots && bots.needsYou > 0) {
+    const plus = bots.more ? '+' : ''
     const parts = [
-      `${bots.needsYou} needs you`,
+      `${bots.needsYou}${plus} needs you`,
       bots.workers > 0 ? `${bots.workers} worker${bots.workers > 1 ? 's' : ''}` : null
     ]
     return {
       text: `? ${parts.filter(Boolean).join(' · ')}`,
       tone: 'accent',
-      tooltip: `Session Timeline: ${bots.needsYou} bot question${bots.needsYou > 1 ? 's' : ''} wait${bots.needsYou > 1 ? '' : 's'} on you${bots.workers ? `, ${bots.workers} worker${bots.workers > 1 ? 's' : ''} running` : ''}. Answer in the bot's chat. Click to open the Timeline.`
+      tooltip: `Session Timeline: ${bots.needsYou}${plus} bot question${bots.needsYou > 1 ? 's' : ''} wait${bots.needsYou > 1 ? '' : 's'} on you${bots.workers ? `, ${bots.workers} worker${bots.workers > 1 ? 's' : ''} running` : ''}. Answer in the bot's chat. Click to open the Timeline.`
     }
   }
   const blocked = agents.filter((a) => a.state === 'blocked').length

@@ -3,6 +3,7 @@ import {
   ORCA_MAX_OUTPUT_BYTES,
   ORCA_TIMEOUT_MS,
   orcaExecOptions,
+  cliNotice,
   fullyAbsolute,
   runOutput,
   OrcaReader,
@@ -120,7 +121,7 @@ test('orca cli: the JSON envelope gives its result or the CLI error; anything el
   assert.deepEqual(parseEnvelope(cliEnvelope({ bots: [] })), { bots: [] })
   assert.throws(
     () => parseEnvelope(JSON.stringify({ ok: false, error: { code: 'invalid_argument', message: 'No bot named x' } })),
-    /No bot named x/
+    /orca failed \(invalid_argument\)$/
   )
   assert.throws(() => parseEnvelope('Usage: orca bot'), /no JSON/)
   assert.throws(() => parseEnvelope('[]'), /no JSON object/)
@@ -219,10 +220,54 @@ test('orca cli: only a run that exited with 0 is read, even when a failed one pr
   assert.throws(() => runOutput(failed, cliEnvelope({ bots: [] }), ''), /orca failed/)
   assert.throws(
     () => runOutput(failed, JSON.stringify({ ok: false, error: { code: 'x', message: 'No bot named Q' } }), ''),
-    /No bot named Q/
+    /orca failed \(x\)$/
   )
-  assert.throws(() => runOutput(failed, '', 'boom\nmore'), /boom/)
+  assert.throws(() => runOutput(failed, '', 'boom\nmore'), /: orca failed$/)
   assert.throws(() => runOutput(Object.assign(new Error('t'), { killed: true }), '{"ok":true}', ''), /timed out/)
+})
+
+test('orca cli: a failure shows a short fixed sentence, never the CLI’s output, a path or an argument', () => {
+  const failed = Object.assign(new Error('Command failed: C:\\Users\\someone\\orca.exe bot item list --bot=Secret'), {
+    code: 1
+  })
+  /** What the panel would show for a run that throws. */
+  const shown = (fn: () => unknown): string => {
+    try {
+      fn()
+    } catch (error) {
+      return cliNotice(error)
+    }
+    return assert.fail('it threw')
+  }
+  const envelope = (error: unknown) => JSON.stringify({ ok: false, error })
+  const notices = [
+    // Raw standard error naming a path.
+    shown(() => runOutput(failed, '', 'Error: open /home/someone/.orca/bots/Secret/state.json\n  at stack')),
+    // The CLI's own message naming the bot and a path; only its code is kept.
+    shown(() =>
+      runOutput(failed, envelope({ code: 'not_found', message: 'No bot named Secret in C:\\Users\\someone' }), '')
+    ),
+    // A code that is itself a path, a message with no code.
+    shown(() => runOutput(failed, envelope({ code: '/home/someone/x', message: 'x' }), '')),
+    shown(() => runOutput(failed, envelope('No bot named Secret'), '')),
+    // Arguments the reader refuses.
+    shown(() => readOnlyArgs(['bot', 'item', 'set'], { '--bot': 'Secret' })),
+    shown(() => readOnlyArgs(['bot', 'chats'], { '--bot': '--Secret' }))
+  ]
+  assert.deepEqual(notices, [
+    'orca failed',
+    'orca failed (not_found)',
+    'orca failed',
+    'orca failed',
+    'orca failed',
+    'orca failed'
+  ])
+  for (const notice of notices) {
+    for (const leak of ['someone', 'Secret', '--bot', 'orca.exe', '/home/', 'stack']) assert.ok(!notice.includes(leak))
+  }
+  assert.equal(cliNotice(new Error('orca timed out')), 'orca timed out')
+  assert.equal(cliNotice(new Error('orca failed (a; rm -rf)')), 'orca failed')
+  assert.equal(cliNotice('not even an error'), 'orca failed')
 })
 
 test('orca cli: the output cap counts UTF-8 bytes, not characters', () => {

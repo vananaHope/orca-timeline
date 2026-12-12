@@ -751,3 +751,37 @@ test('approval: shots collected to be filtered get no id; only the ones kept are
     box.dispose()
   }
 })
+
+test('approval: a shot swapped or written again after it was first checked is never approved, nor read', () => {
+  const box = sandbox()
+  try {
+    const dir = join(box.root, 'shots', 'worker')
+    const swapped = write(join(dir, 'swapped.png'), png())
+    const rewritten = write(join(dir, 'rewritten.png'), png())
+    const same = write(join(dir, 'same.png'), png())
+    const registry = new ShotRegistry()
+    const collected = collectFolderShots([dir], probeApprover())
+    assert.equal(collected.length, 3)
+    // Between the check and the approval: one file replaced by another at the same name (new
+    // inode), one written again in place (same inode, new size and time).
+    renameSync(swapped, join(dir, 'gone.bin'))
+    write(swapped, png(4))
+    writeFileSync(rewritten, Buffer.concat([readFileSync(rewritten), Buffer.alloc(16)]))
+    utimesSync(rewritten, new Date(Date.now() + 60_000), new Date(Date.now() + 60_000))
+    const approved = approveShots(collected, registry.scope('bot-home'))
+    assert.deepEqual(
+      approved.map((s) => s.fileName),
+      ['same.png'],
+      'only the file still as first checked'
+    )
+    assert.equal(registry.size, 1)
+    // A shot with no first check of its own (not from `probeApprover`) is never approved here.
+    assert.deepEqual(approveShots([{ ...approved[0]!, id: 'made-up' }], registry.scope('bot-home')), [])
+    // Read as approved; written again after approval, its read fails.
+    assert.ok(readImageChunk(registry, approved[0]!.id, 0).data.length > 0)
+    writeFileSync(same, Buffer.concat([readFileSync(same), Buffer.alloc(16)]))
+    assert.throws(() => readImageChunk(registry, approved[0]!.id, 0), /changed or not found/)
+  } finally {
+    box.dispose()
+  }
+})

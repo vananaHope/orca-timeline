@@ -83,6 +83,31 @@ const MAIL_HEADER_RE = /^[ \t]*[─━—–\-=]{2,}[ \t]*From:[ \t]*(.+?)[ \t]*
 const MAIL_META_RE =
   /^(?:Subject|From|To|Type|Task(?:[ -]?ID)?|Dispatch(?:[ -]?ID)?|Message[ -]?ID|Thread|Outcome|Files[ -]modified|Report[ -]path)\s*:/i
 
+const PAYLOAD_RE = /\[Payload\s*:\s*\{/
+const PAYLOAD_DISPATCH_RE = /"dispatchId"\s*:\s*"(ctx_[\w-]{1,64})"/
+const PAYLOAD_TASK_RE = /"taskId"\s*:\s*"(task_[\w-]{1,64})"/
+
+/**
+ * A prompt that is one worker's `worker_done` mail and nothing else: a single mail header, no other
+ * mail after it and no words of the person before it, with the dispatch and task its own
+ * `[Payload: {…}]` names. Null for anything else, a bundle of several mails included.
+ */
+export function soloWorkerDone(text: string): { dispatchId: string | null; taskId: string | null } | null {
+  const normalized = text.replace(/\r\n?/g, '\n')
+  const headers = [...normalized.matchAll(MAIL_HEADER_RE)]
+  if (headers.length !== 1) return null
+  const header = headers[0]!
+  if (header[2]!.trim() !== 'worker_done') return null
+  if (cleanMessage(normalized.slice(0, header.index))) return null
+  const body = normalized.slice(header.index + header[0].length)
+  const at = body.search(PAYLOAD_RE)
+  const payload = at < 0 ? '' : body.slice(at, at + 8000)
+  return {
+    dispatchId: PAYLOAD_DISPATCH_RE.exec(payload)?.[1] ?? null,
+    taskId: PAYLOAD_TASK_RE.exec(payload)?.[1] ?? null
+  }
+}
+
 /** A short name for a mail sender: Orca session ids lose their prefix and keep 8 characters. */
 function senderName(raw: string): string {
   const name = raw.replace(/^orca_session_id:/i, '').trim()

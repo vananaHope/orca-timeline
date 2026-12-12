@@ -30,6 +30,8 @@ test('status bar: the local bots’ Needs you questions come first, with their r
   assert.match(bots.tooltip, /Answer in the bot's chat/)
   assert.equal(statusBarState([], { needsYou: 1, workers: 1 }).text, '? 1 needs you · 1 worker')
   assert.equal(statusBarState([], { needsYou: 1, workers: 0 }).text, '? 1 needs you')
+  // The CLI had more pages than were read: at least this many.
+  assert.equal(statusBarState([], { needsYou: 500, workers: 0, more: true }).text, '? 500+ needs you')
   assert.equal(
     statusBarState([{ state: 'waiting' }], { needsYou: 0, workers: 2 }).text,
     '? 1 waiting',

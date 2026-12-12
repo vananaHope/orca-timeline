@@ -22,8 +22,12 @@ export type Turn = {
   files?: string[]
   /** In a bot chat: this prompt is agent mail (a worker's `worker_done`, another bot's reply), drawn as a milestone row. */
   mail?: MailRef
-  /** Agent mail only: the dispatch its payload reports on (`ctx_…`), to tell one worker's mail from another's. */
+  /**
+   * A worker's `worker_done` mail alone in its prompt (no other mail, no words of the person): the
+   * dispatch (`ctx_…`) and task (`task_…`) its payload reports on, to tell one worker's mail from another's.
+   */
   dispatchId?: string
+  taskId?: string
 }
 
 /** One piece of Orca agent mail a bot chat received: its kind (`worker_done`, `handoff`, …), sender and subject. */
@@ -240,7 +244,14 @@ export type BotsOverview = {
   available: boolean
   notice: string | null
   bots: BotStatusRow[]
+  /** Oldest first; may hold fewer than wait (see `questionsTruncated`), each made compact. */
   questions: BotQuestion[]
+  /** How many questions wait, all bots together, even those `questions` leaves out. */
+  questionsTotal: number
+  /** Some questions are not in `questions`: the answer's budget or the pages read ran out. */
+  questionsTruncated: boolean
+  /** The CLI had more Needs you pages than were read: `questionsTotal` is the least that wait. */
+  questionsMore: boolean
   workers: BotWorkerRow[]
   at: number
 }
@@ -447,6 +458,6 @@ declare module 'orca' {
     /** A hook saw a new image. */
     'shots.changed': { count: number }
     /** The local bots' questions or workers changed. */
-    'bots.changed': { needsYou: number; workers: number }
+    'bots.changed': { needsYou: number; workers: number; more: boolean }
   }
 }

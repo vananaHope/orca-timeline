@@ -205,33 +205,66 @@ export const runOrca: OrcaRunner = (args) =>
 
 /**
  * The output of a finished run, only when it exited with 0: a run that failed is an error even
- * when it printed a whole `ok: true` envelope. A failed run's own error envelope gives the reason.
+ * when it printed a whole `ok: true` envelope. Its reason is one of a few fixed sentences (with the
+ * CLI's error code, when it printed one): never its standard error or output, which may name local
+ * paths, arguments or what a bot said.
  */
-export function runOutput(error: Error | null, stdout: unknown, stderr: unknown): string {
+export function runOutput(error: Error | null, stdout: unknown, _stderr?: unknown): string {
   if (!error) return typeof stdout === 'string' ? stdout : String(stdout ?? '')
   const e = error as NodeJS.ErrnoException & { killed?: boolean }
-  const reason = e.killed ? 'orca timed out' : (envelopeError(stdout) ?? failureReason(e, stderr))
-  throw new CommandError(reason || 'orca failed', e.code === 'ENOENT' ? 'unavailable' : 'action_failed')
+  const reason = e.killed ? 'orca timed out' : (envelopeError(stdout) ?? failureReason(e))
+  throw new CommandError(reason, e.code === 'ENOENT' ? 'unavailable' : 'action_failed')
 }
 
-/** Why a run failed, from its error and its standard error. */
-function failureReason(e: NodeJS.ErrnoException, stderr: unknown): string {
-  return e.code === 'ENOENT'
-    ? 'orca CLI not found'
-    : /maxBuffer/i.test(e.message)
-      ? 'orca printed too much'
-      : (String(stderr).trim().split('\n')[0] ?? e.message)
+/** Why a run failed, from its error alone. */
+function failureReason(e: NodeJS.ErrnoException): string {
+  if (e.code === 'ENOENT') return 'orca CLI not found'
+  if (/maxBuffer/i.test(e.message)) return 'orca printed too much'
+  return 'orca failed'
 }
 
-/** The CLI's own error message, when a failed run printed its JSON error envelope. */
+/** An error code safe to show: a short word such as `not_found`, nothing else. */
+function safeCode(code: unknown): string | null {
+  return typeof code === 'string' && /^[A-Za-z][\w.-]{0,39}$/.test(code) ? code : null
+}
+
+/** `orca failed (not_found)`: the fixed sentence for a failed run, with the CLI's code when safe. */
+function failed(code: unknown): string {
+  const safe = safeCode(code)
+  return safe ? `orca failed (${safe})` : 'orca failed'
+}
+
+/** The reason a failed run printed in its JSON error envelope, as a fixed sentence, or null. */
 export function envelopeError(stdout: unknown): string | null {
   if (typeof stdout !== 'string' || !stdout.trim().startsWith('{')) return null
   try {
     parseEnvelope(stdout)
     return 'orca failed'
   } catch (error) {
-    return error instanceof Error ? error.message : 'orca failed'
+    return error instanceof CommandError ? cliNotice(error) : 'orca failed'
   }
+}
+
+/** The sentences a failed `orca` run may show the person: fixed, with no output, path or argument. */
+const SHOWN_FAILURES = new Set([
+  'orca CLI not found',
+  'orca CLI not available',
+  'orca CLI not found in the Orca install folder or on PATH',
+  'orca timed out',
+  'orca printed too much',
+  'orca printed no JSON',
+  'orca printed no JSON object',
+  'orca failed'
+])
+
+/**
+ * What the panel may show of an `orca` failure: one of `SHOWN_FAILURES` or `orca failed (<code>)`,
+ * and `orca failed` for anything else (a refused argument, an unexpected error, raw output).
+ */
+export function cliNotice(error: unknown): string {
+  const text = error instanceof Error ? error.message : ''
+  if (SHOWN_FAILURES.has(text) || /^orca failed \([A-Za-z][\w.-]{0,39}\)$/.test(text)) return text
+  return 'orca failed'
 }
 
 /** An `orca … --json` answer: its `result`, or the CLI's own error. */
@@ -248,10 +281,9 @@ export function parseEnvelope(stdout: string): unknown {
     parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null
   if (!envelope) throw new CommandError('orca printed no JSON object', 'action_failed')
   if (envelope.ok === false) {
-    const error = envelope.error as { code?: unknown; message?: unknown } | string | undefined
-    const message =
-      typeof error === 'string' ? error : typeof error?.message === 'string' ? error.message : 'orca failed'
-    throw new CommandError(message.slice(0, 300), 'action_failed')
+    // Only the code: the CLI's message may name paths, arguments or a bot's words.
+    const error = envelope.error as { code?: unknown } | string | undefined
+    throw new CommandError(failed(typeof error === 'object' ? error?.code : null), 'action_failed')
   }
   return envelope.result ?? null
 }

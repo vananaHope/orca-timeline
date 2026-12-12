@@ -22,11 +22,14 @@ import type {
 import {
   botsLine,
   isPullUrl,
+  answerDraftKey,
   mailLine,
   milestoneTone,
+  questionsNote,
   replyText,
   sourceTag,
   switchEffects,
+  waitingCount,
   type ShownPlace
 } from './bots'
 import { copyText, h, icon } from '../ui/dom'
@@ -426,7 +429,17 @@ async function loadBots(force = false) {
     render()
   } catch (error) {
     if (seq !== botsSeq) return
-    state.bots = { available: false, notice: message(error), bots: [], questions: [], workers: [], at: Date.now() }
+    state.bots = {
+      available: false,
+      notice: message(error),
+      bots: [],
+      questions: [],
+      questionsTotal: 0,
+      questionsTruncated: false,
+      questionsMore: false,
+      workers: [],
+      at: Date.now()
+    }
     render()
   }
 }
@@ -808,7 +821,7 @@ function tabsRow() {
       },
       h('span', { class: 'wide' }, 'Bots & Workers'),
       h('span', { class: 'narrow' }, 'Bots'),
-      count(activeCount + (state.bots?.questions.length ?? 0))
+      count(activeCount + Math.max(state.bots?.questionsTotal ?? 0, state.bots?.questions.length ?? 0))
     )
   )
 }
@@ -857,7 +870,7 @@ function attentionRow() {
         on: { click: () => openSheet({ kind: 'botQuestions' }, key) }
       },
       icon('question', 13),
-      h('span', { class: 'txt' }, `Questions (${botQuestions.length} waiting)`),
+      h('span', { class: 'txt' }, `Questions (${waitingCount(state.bots) ?? botQuestions.length} waiting)`),
       h('span', { class: 'first' }, `${first.bot} #${first.item} · ${first.decisions[0]?.question ?? first.title}`),
       icon('next', 12)
     )
@@ -1894,7 +1907,7 @@ function botsSection(now: number) {
             on: { click: () => openSheet({ kind: 'botQuestions' }, 'open:botQuestions:active') }
           },
           icon('question', 13),
-          h('span', { class: 'txt' }, `Questions (${overview.questions.length} waiting)`),
+          h('span', { class: 'txt' }, `Questions (${waitingCount(overview) ?? overview.questions.length} waiting)`),
           icon('next', 12)
         )
       : null,
@@ -2157,8 +2170,10 @@ function botQuestionsSheet() {
   const questions = state.bots?.questions ?? []
   if (!questions.length) return h('div', { class: 'empty' }, 'No bot waits on you now.')
   const now = Date.now()
+  const note = questionsNote(state.bots)
   return [
     h('p', { class: 'hint' }, "Session Timeline never answers for you: copy an answer, then reply in the bot's chat."),
+    ...(note ? [h('p', { class: 'notice', role: 'status' }, note)] : []),
     ...questions.map((q) => {
       const key = `botq:${q.id}`
       return h(
@@ -2182,7 +2197,11 @@ function botQuestionsSheet() {
   ]
 }
 
-/** What the person types as their own answer, per question, kept across redraws. */
+/**
+ * What the person types as their own answer, per question (its item and question event, see
+ * `answerDraftKey`), kept across redraws: one question's draft never shows under another, even a
+ * new question on the same item. Drafts of questions no longer waiting are dropped.
+ */
 const answerDrafts = new Map<string, string>()
 
 /** One bot question: its context, each decision's choices to copy, an answer of one's own, and the way to the chat. */
@@ -2190,14 +2209,20 @@ function botQuestionSheet(id: string) {
   const q: BotQuestion | undefined = state.bots?.questions.find((x) => x.id === id)
   if (!q) return h('div', { class: 'empty' }, 'This question is answered or no longer waits.')
   const now = Date.now()
+  const draftKey = answerDraftKey(q)
+  if (state.bots?.available && !state.bots.questionsTruncated) {
+    for (const key of answerDrafts.keys()) {
+      if (!state.bots.questions.some((x) => answerDraftKey(x) === key)) answerDrafts.delete(key)
+    }
+  }
   const draft = h('textarea', {
     class: 'answer',
     rows: 3,
     placeholder: 'Write your own answer…',
-    [FOCUS_ATTR]: `answer:${q.id}`,
-    on: { input: (event: Event) => answerDrafts.set(q.id, (event.target as HTMLTextAreaElement).value) }
+    [FOCUS_ATTR]: `answer:${draftKey}`,
+    on: { input: (event: Event) => answerDrafts.set(draftKey, (event.target as HTMLTextAreaElement).value) }
   }) as HTMLTextAreaElement
-  draft.value = answerDrafts.get(q.id) ?? ''
+  draft.value = answerDrafts.get(draftKey) ?? ''
   return h(
     'article',
     { class: 'attn-card question' },
@@ -2252,7 +2277,7 @@ function botQuestionSheet(id: string) {
           class: 'btn',
           on: {
             click: () => {
-              const text = (answerDrafts.get(q.id) ?? '').trim()
+              const text = (answerDrafts.get(draftKey) ?? '').trim()
               if (text) void copy(text, 'your answer')
               else toast('Write an answer first')
             }

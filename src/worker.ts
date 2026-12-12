@@ -23,7 +23,16 @@ import { CommandError, runClaude, type ClaudeRunner } from './exec.ts'
 import { findImagePaths } from './extract.ts'
 import { mergeCommit, runGit, sessionCommits, type GitRunner } from './git.ts'
 import { OrcaReader, runOrca, type OrcaRunner } from './orca-cli.ts'
-import { BotCenter, botsSignature, liveWorkers, placeFolder, pullParts, repoRows, type ChatPlace } from './rollup.ts'
+import {
+  BotCenter,
+  botsSignature,
+  fitOverview,
+  liveWorkers,
+  placeFolder,
+  pullParts,
+  repoRows,
+  type ChatPlace
+} from './rollup.ts'
 import { jsonText, type ParsedTranscript } from './parsers/builder.ts'
 import { defaultEnv, expandHome, normalizePath, pathApi, samePath, type LocalEnv } from './paths.ts'
 import type {
@@ -42,7 +51,14 @@ import type {
   Shot,
   TimelineData
 } from './protocol.ts'
-import { isLocalHost, isSessionKey, SessionTracker, sessionTitle, type FocusedWorkspace } from './sessions.ts'
+import {
+  isLocalHost,
+  isSessionKey,
+  SessionTracker,
+  sessionTitle,
+  type FocusedWorkspace,
+  type WorkspaceListRow
+} from './sessions.ts'
 import {
   approveShots,
   collectDetectedShots,
@@ -205,7 +221,7 @@ export function createWorker(deps: WorkerDeps) {
       host: orca.host,
       env: deps.env,
       log,
-      botChats: (home) => bots.chats(home)
+      botChats: (home, fresh) => bots.chats(home, fresh)
     })
     /** The images frames may read, by the random ids the worker gave them. */
     const registry = new ShotRegistry(deps.env.platform)
@@ -266,6 +282,15 @@ export function createWorker(deps: WorkerDeps) {
     }
 
     const notInWorkspace = () => hostError('not_found', 'That session is not in the focused workspace')
+    /**
+     * The focus read once more, after every wait of a check and right before `editor.open`: a
+     * focus that moved while the CLI or the host answered refuses the open.
+     */
+    const stillFocused = async (focused: FocusedWorkspace): Promise<FocusedWorkspace> => {
+      const now = await tracker.focusedWorkspace()
+      if (!now || focusKey(now) !== focusKey(focused) || now.hostId !== focused.hostId) throw notInWorkspace()
+      return now
+    }
     const notOneOfItsFiles = () => hostError('not_permitted', 'That file is not one this session wrote')
 
     /**
@@ -369,6 +394,20 @@ export function createWorker(deps: WorkerDeps) {
     }
     const inScope = (at: number, scope: Pick<DispatchScope, 'from' | 'to'>) => at >= scope.from && at <= scope.to
 
+    /**
+     * A worker workspace's own convention folders: by its workspace name and folder name, never its
+     * project's (`<root>/<project>`), which every checkout of the project shares. A name that is the
+     * project's too is left out.
+     */
+    const workerShotDirs = (root: string, row: WorkspaceListRow, folder: string): string[] => {
+      const base = folder
+        .replace(/[\\/]+$/, '')
+        .split(/[\\/]/)
+        .pop()
+      const shared = new Set(conventionDirs(root, [row.project], platform).map((d) => normalizePath(d, platform)))
+      return conventionDirs(root, [row.name, base], platform).filter((d) => !shared.has(normalizePath(d, platform)))
+    }
+
     /** Live worker workspaces of a chat the worker may read: a local folder Orca lists, no bot home. */
     const livePlaces = (ctx: ChatContext | null): { place: ChatPlace; folder: string }[] =>
       (ctx?.places ?? [])
@@ -418,33 +457,34 @@ export function createWorker(deps: WorkerDeps) {
         }
       }
       const auto = collectDetectedShots(detected, ref.path, deps.env.home, approver, deps.env.platform)
-      // A bot chat adds its workers' shots: their project folders while they worked, and the images
-      // their transcripts name. Every id is still tied to the focused bot home.
+      // A bot chat adds its workers' shots, each only with proof it is that dispatch's: the images
+      // the dispatch's own transcript names, the hook saw in the worker's workspace, or that sit in
+      // the worker's own folder, all within the dispatch. Every id is still tied to the bot home.
       const fromWorkers: Shot[][] = []
       const ctx = key ? await chatContext(focused, key) : null
-      // Collected unapproved, filtered to the worker's own time and transcripts, and only then
-      // approved for the bot home: a shot a filter leaves out never gets an id.
+      // Collected unapproved, filtered, and only then approved for the bot home, each as the very
+      // file first checked: a shot a filter leaves out never gets an id.
       const probe = probeApprover(platform)
+      const hooks = await hookShots()
       for (const { place, folder: workerFolder } of livePlaces(ctx)) {
         const row = place.row!
-        const from = place.startedAt !== null ? place.startedAt - SHOT_WINDOW_MS : null
-        const to = (place.settledAt ?? deps.now()) + SHOT_WINDOW_MS
-        const base = workerFolder
-          .replace(/[\\/]+$/, '')
-          .split(/[\\/]/)
-          .pop()
-        const own =
-          from === null
-            ? []
-            : collectFolderShots(conventionDirs(root, [row.project, row.name, base], platform), probe, platform).filter(
-                (s) => s.at >= from && s.at <= to
-              )
-        const images: DetectedImage[] = dispatchScopes(place, workerFolder).flatMap((scope) =>
-          scope.parsed.imagePaths
-            .filter((image) => inScope(image.at, scope))
-            .map((image) => ({ ...image, source: 'transcript' as const }))
-        )
+        const scopes = dispatchScopes(place, workerFolder)
+        if (!scopes.length) continue
+        const inDispatch = (at: number) => scopes.some((scope) => inScope(at, scope))
+        const images: DetectedImage[] = [
+          ...scopes.flatMap((scope) =>
+            scope.parsed.imagePaths
+              .filter((image) => inScope(image.at, scope))
+              .map((image) => ({ ...image, source: 'transcript' as const }))
+          ),
+          ...hooks
+            .filter((h) => h.workspaceId === row.id && inDispatch(h.at))
+            .map((h) => ({ path: h.path, at: h.at, source: 'hook' as const }))
+        ]
         const seen = collectDetectedShots(images, workerFolder, deps.env.home, probe, platform)
+        const own = collectFolderShots(workerShotDirs(root, row, workerFolder), probe, platform).filter((s) =>
+          inDispatch(s.at)
+        )
         fromWorkers.push(approveShots([...own, ...seen], approver).map((s) => ({ ...s, worker: row.name })))
       }
       const shots = mergeShots([folder, auto, ...fromWorkers], deps.env.platform).slice(0, MAX_LISTED_SHOTS)
@@ -753,6 +793,7 @@ export function createWorker(deps: WorkerDeps) {
         ) {
           throw notInWorkspace()
         }
+        await stillFocused(focused)
         const files = workspaceFiles(tracker.transcript(key)?.files ?? [], now.ref.path, deps.env.platform)
         if (!files.some((f) => f.path === path)) throw notOneOfItsFiles()
         if (workspaceFileIdentity(now.ref.path, path, deps.env.platform) !== listed) throw notOneOfItsFiles()
@@ -815,6 +856,9 @@ export function createWorker(deps: WorkerDeps) {
         }
         const row = (await tracker.workspaceRows()).find((r) => r.id === listed.workspaceId)
         if (!row || !isLocalHost(row.hostId) || !samePath(row.path, listed.root, platform)) throw notOneOfItsFiles()
+        // The CLI and the host took time to answer: the focus may have moved meanwhile. Nothing
+        // waits between this read and `editor.open`, only the file checks below.
+        await stillFocused(focused)
         const touches = dispatchScopes(place, listed.root).flatMap((scope) =>
           scope.parsed.files.filter((f) => inScope(f.at, scope))
         )
@@ -826,10 +870,14 @@ export function createWorker(deps: WorkerDeps) {
       return { opened: true }
     }
 
+    // Compact questions, oldest first, within the answer; the total and a truncation flag tell the
+    // panel how many wait when they do not all fit, so none goes missing in silence.
     orca.panels.handle('bots.overview', async (input) =>
       within(
-        await bots.overview(
-          Boolean(input && typeof input === 'object' && (input as { force?: unknown }).force === true)
+        fitOverview(
+          await bots.overview(
+            Boolean(input && typeof input === 'object' && (input as { force?: unknown }).force === true)
+          )
         )
       )
     )
@@ -966,7 +1014,11 @@ export function createWorker(deps: WorkerDeps) {
       const agents = (await tracker.activeWorkspaces()).flatMap((w) => w.agents)
       const overview = await bots.overview().catch(() => null)
       const counts = overview?.available
-        ? { needsYou: overview.questions.length, workers: liveWorkers(overview) }
+        ? {
+            needsYou: Math.max(overview.questionsTotal, overview.questions.length),
+            workers: liveWorkers(overview),
+            more: overview.questionsMore
+          }
         : null
       // Not only the counts: a question replaced by another (same count) is a change too.
       const botStamp = botsSignature(overview) ?? ''

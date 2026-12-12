@@ -2,6 +2,7 @@
 // text a quick reply copies, the pull request links it may open. Pure: unit-tested in Node.
 import type {
   BotDecision,
+  BotQuestion,
   BotsOverview,
   MailRef,
   Milestone,
@@ -54,14 +55,40 @@ export function sourceTag(
   return workers?.find((w) => w.id === worker)?.label ?? null
 }
 
+/**
+ * How many questions wait, as the panel writes it: every bot's together, even those the answer
+ * left out (`questionsTotal`); `500+` when the CLI had more than were read.
+ */
+export function waitingCount(overview: BotsOverview | null): string | null {
+  if (!overview?.available) return null
+  const total = Math.max(overview.questionsTotal ?? 0, overview.questions.length)
+  if (!total) return null
+  return `${total}${overview.questionsMore ? '+' : ''}`
+}
+
+/** A line under the questions when not all of them are listed, or null when all are. */
+export function questionsNote(overview: BotsOverview | null): string | null {
+  const count = waitingCount(overview)
+  if (!overview || !count || !overview.questionsTruncated) return null
+  return `Showing the oldest ${overview.questions.length} of ${count} questions: the rest show here as these are answered.`
+}
+
+/**
+ * The key a question's own answer draft is kept under: its id (bot and item) and the question
+ * event, so a new question on the same item starts from an empty draft.
+ */
+export function answerDraftKey(q: Pick<BotQuestion, 'id' | 'eventId' | 'since'>): string {
+  return JSON.stringify([q.id, q.eventId ?? `at:${q.since}`])
+}
+
 /** `? 2 needs you · 3 workers` for the Bots & Workers tab and the strip. */
 export function botsLine(overview: BotsOverview | null): string | null {
   if (!overview?.available) return null
   const working = overview.workers.filter((w) => w.live && /working|running/i.test(w.state)).length
-  const parts = [
-    overview.questions.length ? `${overview.questions.length} needs you` : null,
-    `${working} worker${working === 1 ? '' : 's'}`
-  ].filter(Boolean)
+  const waiting = waitingCount(overview)
+  const parts = [waiting ? `${waiting} needs you` : null, `${working} worker${working === 1 ? '' : 's'}`].filter(
+    Boolean
+  )
   return parts.join(' · ')
 }
 

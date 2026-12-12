@@ -9,7 +9,7 @@ import {
   type AskedQuestion,
   type FileTouch
 } from '../activity.ts'
-import { cleanMessage, isSilentReply } from '../clean.ts'
+import { cleanMessage, isSilentReply, soloWorkerDone } from '../clean.ts'
 import {
   endsWithQuestion,
   findImagePaths,
@@ -137,11 +137,35 @@ export function parseTranscriptFile(
 
 const MAX_DISPATCHES = 50
 const ID = 'ctx_[\\w-]{1,64}'
+const TASK = 'task_[\\w-]{1,64}'
+/** Where Orca's worker preamble opens a prompt: its first lines, before the task. */
+const PREAMBLE_HEAD_CHARS = 600
+/** Blocks an agent injects ahead of a prompt (`<system-reminder>…</system-reminder>`). */
+const LEADING_BLOCKS_RE = /^(?:\s*<([\w-]{1,40})(?:\s[^>]*)?>[\s\S]*?<\/\1\s*>)+/
+const PREAMBLE_OPENING_RE = /^You are working inside Orca, a multi-agent IDE\. You are a dispatched worker\.$/m
+const PREAMBLE_TASK_RE = new RegExp(`^Your task ID is: (${TASK})[ \\t]*$`, 'm')
 
-/** The dispatch ids a worker preamble hands a session (`--dispatch-id ctx_…`), in order. */
+/**
+ * The dispatch ids Orca's worker preamble hands a session, in order. Only the preamble as Orca
+ * writes it counts: its opening line at the very start of the prompt, its `Your task ID is:` line,
+ * and an `orca orchestration` command line giving that same task and `--dispatch-id ctx_…`. Words
+ * that only mention a dispatch, a flag or an id anywhere else hand nothing.
+ */
 export function preambleDispatchIds(text: string): string[] {
+  const head = text
+    .replace(/^\uFEFF/, '')
+    .replace(LEADING_BLOCKS_RE, '')
+    .trimStart()
+  const opening = PREAMBLE_OPENING_RE.exec(head)
+  if (!opening || opening.index > 0) return []
+  const task = PREAMBLE_TASK_RE.exec(head.slice(0, PREAMBLE_HEAD_CHARS))?.[1]
+  if (!task) return []
+  const command = new RegExp(
+    `^[ \\t]*orca orchestration [a-z-]+ .*--task-id ${task} --dispatch-id (${ID})(?=[ \\t]|$)`,
+    'gm'
+  )
   const out: string[] = []
-  for (const m of text.matchAll(new RegExp(`--dispatch-id[ =]+(${ID})\\b`, 'g'))) {
+  for (const m of head.matchAll(command)) {
     if (!out.includes(m[1]!)) out.push(m[1]!)
   }
   return out
@@ -299,8 +323,10 @@ export class TurnBuilder {
     this.userPromptCount += 1
     this.promptTimes.push(at)
     if (this.firstPrompt === null) this.firstPrompt = preview(redact(clean), 2000)
-    const mailDispatch = payloadDispatchId(raw)
-    if (!mailDispatch) {
+    // Only a prompt that is one worker's `worker_done` mail alone reports on a dispatch.
+    const solo = soloWorkerDone(raw)
+    const mailDispatch = solo?.dispatchId ?? null
+    if (!solo) {
       for (const id of preambleDispatchIds(raw)) {
         if (this.dispatches.length < MAX_DISPATCHES) this.dispatches.push({ id, at })
       }
@@ -315,7 +341,7 @@ export class TurnBuilder {
       tools: [],
       texts: [clean],
       moreTools: 0,
-      ...(mailDispatch ? { dispatchId: mailDispatch } : {})
+      ...(mailDispatch ? { dispatchId: mailDispatch, ...(solo?.taskId ? { taskId: solo.taskId } : {}) } : {})
     }
     this.flush()
   }

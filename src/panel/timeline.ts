@@ -51,19 +51,34 @@ type Entry = { at: number; turn?: Turn; shot?: Shot; commit?: CommitRef; milesto
 /** A worker's `worker_done` mail and the CLI's record of that worker finishing are one event when this close. */
 export const SAME_EVENT_MS = 10 * 60 * 1000
 
+/** A turn that is one `worker_done` mail alone: one mail line, nothing typed around it. */
+function soloMail(t: Turn): boolean {
+  if (t.role !== 'user' || t.mail?.kind !== 'worker_done' || !t.dispatchId) return false
+  return (t.text.match(/^✉ /gm) ?? []).length === 1 && t.text.startsWith('✉ ')
+}
+
 /**
- * The turns of a bot chat to draw: a worker's `worker_done` mail is left out only when a milestone
- * already shows that same worker finishing (its dispatch, from the mail's payload) within
- * `SAME_EVENT_MS` of it; the milestone has its report, pull request and workspace. A mail that
- * names no dispatch, or another worker's, stays.
+ * The turns of a bot chat to draw: a worker's `worker_done` mail is left out only when it pairs,
+ * one to one, with the milestone of that same worker finishing. The mail is alone in its turn (no
+ * other mail, no words of the person) and names its dispatch; within `SAME_EVENT_MS` of each other,
+ * exactly one finished milestone carries that dispatch and exactly one such mail names it. The
+ * milestone has its report, pull request and workspace. Anything else stays.
  */
 export function withoutDoubledMail(turns: readonly Turn[], milestones: readonly Milestone[]): Turn[] {
   const settled = milestones.filter((m) => (m.kind === 'done' || m.kind === 'failed') && m.dispatchIds?.length)
   if (!settled.length) return [...turns]
-  return turns.filter((t) => {
-    if (t.mail?.kind !== 'worker_done' || !t.dispatchId) return true
-    return !settled.some((m) => m.dispatchIds!.includes(t.dispatchId!) && Math.abs(m.at - t.at) <= SAME_EVENT_MS)
-  })
+  const mails = turns.filter(soloMail)
+  const near = (a: { at: number }, b: { at: number }) => Math.abs(a.at - b.at) <= SAME_EVENT_MS
+  const milestonesOf = (t: Turn) => settled.filter((m) => m.dispatchIds!.includes(t.dispatchId!) && near(m, t))
+  const mailsOf = (m: Milestone) => mails.filter((t) => m.dispatchIds!.includes(t.dispatchId!) && near(m, t))
+  const hidden = new Set<string>()
+  for (const t of mails) {
+    const pair = milestonesOf(t)
+    if (pair.length !== 1) continue
+    const back = mailsOf(pair[0]!)
+    if (back.length === 1 && back[0] === t) hidden.add(t.id)
+  }
+  return turns.filter((t) => !hidden.has(t.id))
 }
 
 /** True when an entry shows under `filter`. */

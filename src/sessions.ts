@@ -97,8 +97,8 @@ export type SessionTrackerDeps = {
   host: WorkerHost
   env: LocalEnv
   log?: (message: string) => void
-  /** A bot's open chats (`orca bot chats`), or null when the CLI cannot tell. */
-  botChats?: (home: BotHome) => Promise<CliChat[] | null>
+  /** A bot's open chats (`orca bot chats`), or null when the CLI cannot tell; `fresh` reads past every cache. */
+  botChats?: (home: BotHome, fresh?: boolean) => Promise<CliChat[] | null>
 }
 
 /** Transcripts read to match bot chats, newest first: older ones are matched by time alone. */
@@ -251,14 +251,18 @@ export class SessionTracker {
     const focused = focusedNow === undefined ? await this.focusedWorkspace() : focusedNow
     if (!focused) return false
     const workspace = SessionTracker.workspaceKey(focused)
-    // `fresh`: the sessions are listed again, so a session gone since the last listing no longer counts.
+    // `fresh`: the sessions are listed again, the bot's chats read again from the CLI past its cache,
+    // so a session or chat gone since the last listing no longer counts.
     if (!options.fresh && this.listed?.workspace === workspace && this.listed.keys.has(key)) return true
-    const { sessions } = await this.listSessions(focused)
+    const { sessions } = await this.listSessions(focused, { fresh: options.fresh === true })
     return sessions.some((s) => s.key === key)
   }
 
   /** The focused workspace's sessions, sorted, with the one to show first. */
-  async listSessions(focusedNow?: FocusedWorkspace | null): Promise<{
+  async listSessions(
+    focusedNow?: FocusedWorkspace | null,
+    options: { fresh?: boolean } = {}
+  ): Promise<{
     workspace: WorkspaceRef | null
     sessions: SessionInfo[]
     selectedKey: string | null
@@ -367,19 +371,19 @@ export class SessionTracker {
       })
     ).map((s) => ({ ...s, title: sessionTitle(s.title) || `${s.agent} ${s.sessionId.slice(0, 8)}` }))
     // A bot home on a paired host is not this computer's: its chats are never read.
-    if (isLocalHost(focused.hostId)) list = await this.withChats(ref, list)
+    if (isLocalHost(focused.hostId)) list = await this.withChats(ref, list, options.fresh === true)
     for (const s of list) this.sessionInfo.set(s.key, s)
     this.listed = { workspace: SessionTracker.workspaceKey(focused), keys: new Set(list.map((s) => s.key)) }
     return { workspace: ref, sessions: list, selectedKey: list[0]?.key ?? null }
   }
 
   /** In a bot home: its chats in place of its sessions, each matched to its transcript. */
-  private async withChats(ref: WorkspaceRef, list: SessionInfo[]): Promise<SessionInfo[]> {
+  private async withChats(ref: WorkspaceRef, list: SessionInfo[], fresh: boolean): Promise<SessionInfo[]> {
     const home = this.deps.botChats ? botHomeOf(ref.path, this.deps.env.platform) : null
     if (!home || !this.deps.botChats) return list
     let chats: CliChat[] | null = null
     try {
-      chats = await this.deps.botChats(home)
+      chats = await this.deps.botChats(home, fresh)
     } catch (error) {
       this.deps.log?.(`bot chats failed: ${error instanceof Error ? error.message : String(error)}`)
     }

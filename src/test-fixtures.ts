@@ -602,6 +602,32 @@ export const OTHER_BOT_ID = '00000000-0000-4000-8000-0000000000b2'
 export const HOME_CHAT = '00000000-0000-4000-8000-00000000c001'
 export const WORK_CHAT = '00000000-0000-4000-8000-00000000c002'
 export const WORKER_DISPATCH = 'ctx_0000000000a1'
+export const WORKER_TASK = 'task_0000000000a1'
+
+/**
+ * The worker preamble as Orca writes it into a dispatched worker's first prompt, with synthetic
+ * session, task and dispatch ids, then the task itself.
+ */
+export function workerPreamble(task: string, dispatch: string, taskId = WORKER_TASK): string {
+  const from = 'orca_session_id:00000000-0000-4000-8000-0000000000c2'
+  return [
+    'You are working inside Orca, a multi-agent IDE. You are a dispatched worker.',
+    "Your coordinator's Orca session ID is: orca_session_id:00000000-0000-4000-8000-0000000000c1",
+    `Your task ID is: ${taskId}`,
+    `Your Orca session ID is: ${from}`,
+    '',
+    '=== CLI COMMANDS ===',
+    '',
+    '```sh',
+    `  orca orchestration ask --from ${from} --question "<your question>"`,
+    `  orca orchestration send --from ${from} --type escalation --subject "Blocked: <reason>" --body "<details>" --task-id ${taskId} --dispatch-id ${dispatch}`,
+    `  orca orchestration send --from ${from} --type worker_done --subject "<short status>" --body "<summary>" --task-id ${taskId} --dispatch-id ${dispatch} --outcome succeeded`,
+    '```',
+    '',
+    '=== TASK ===',
+    task
+  ].join('\n')
+}
 
 /** A bot home with its `bot.json` under the fake home folder. */
 export function writeBotHome(env: LocalEnv, dir = 'helper', name = 'Helper Bot', id = BOT_ID): string {
