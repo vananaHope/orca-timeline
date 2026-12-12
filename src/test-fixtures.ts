@@ -608,8 +608,11 @@ export const WORKER_TASK = 'task_0000000000a1'
  * The worker preamble as Orca writes it into a dispatched worker's first prompt, with synthetic
  * session, task and dispatch ids, then the task itself.
  */
+/** The worker's own Orca session (its terminal) in `workerPreamble`. */
+export const WORKER_SESSION = 'orca_session_id:00000000-0000-4000-8000-0000000000c2'
+
 export function workerPreamble(task: string, dispatch: string, taskId = WORKER_TASK): string {
-  const from = 'orca_session_id:00000000-0000-4000-8000-0000000000c2'
+  const from = WORKER_SESSION
   return [
     'You are working inside Orca, a multi-agent IDE. You are a dispatched worker.',
     "Your coordinator's Orca session ID is: orca_session_id:00000000-0000-4000-8000-0000000000c1",

@@ -23,6 +23,7 @@ import {
   botsLine,
   isPullUrl,
   answerDraftKey,
+  mailExtra,
   mailLine,
   milestoneTone,
   questionsNote,
@@ -1205,7 +1206,9 @@ function mailRow(t: Turn) {
           on: { click: () => openSheet({ kind: 'turn', turn: t }, key) }
         },
         h('span', { class: 'mtext' }, mailLine(mail))
-      )
+      ),
+      // The person's own words in the same prompt (after the payload): shown, never folded away.
+      mailExtra(t.text) ? h('div', { class: 'mnote' }, mailExtra(t.text)) : null
     )
   )
 }

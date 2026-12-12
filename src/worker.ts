@@ -18,7 +18,7 @@ import {
   workspaceFiles,
   type ListedFile
 } from './deliverables.ts'
-import { botHomeOf, chatMilestones, markMail, pullLabel, type BotHome } from './bots.ts'
+import { botHomeOf, chatMilestones, markMail, pullLabel, sameTerminal, type BotHome } from './bots.ts'
 import { CommandError, runClaude, type ClaudeRunner } from './exec.ts'
 import { findImagePaths } from './extract.ts'
 import { mergeCommit, runGit, sessionCommits, type GitRunner } from './git.ts'
@@ -26,8 +26,8 @@ import { OrcaReader, runOrca, type OrcaRunner } from './orca-cli.ts'
 import {
   BotCenter,
   botsSignature,
-  fitOverview,
   liveWorkers,
+  overviewAnswer,
   placeFolder,
   pullParts,
   repoRows,
@@ -109,8 +109,11 @@ const WORKER_TRANSCRIPTS = 10
 /** Shot listings (workspace and session) whose ids `compare.open` remembers. */
 const MAX_LISTINGS = 30
 
-/** The part of a worker workspace transcript that is one dispatch. */
-type DispatchScope = { parsed: ParsedTranscript; from: number; to: number }
+/**
+ * The part of a worker workspace transcript that is one dispatch, and the worker's own Orca
+ * session (its terminal) as the preamble that handed it the dispatch names it, when it does.
+ */
+type DispatchScope = { parsed: ParsedTranscript; from: number; to: number; terminal: string | null }
 
 /**
  * A worker file the panel was shown, with what tied it to the chat then: who it was, the worker
@@ -283,13 +286,45 @@ export function createWorker(deps: WorkerDeps) {
 
     const notInWorkspace = () => hostError('not_found', 'That session is not in the focused workspace')
     /**
-     * The focus read once more, after every wait of a check and right before `editor.open`: a
-     * focus that moved while the CLI or the host answered refuses the open.
+     * The focus generation: one more at each `workspace.changed` that names another focused
+     * workspace (or none), not for terminals opened, closed or renamed in the same one. A request
+     * that opens a file takes it first; a change seen at any point after, even while
+     * `workspace.readContext` or `workspace.list` was still answering, refuses the open.
      */
-    const stillFocused = async (focused: FocusedWorkspace): Promise<FocusedWorkspace> => {
+    let focusSeq = 0
+    let focusSeen: string | null = null
+    const noteFocus = (context: { workspaceId?: string; branch: string; displayName: string } | null | undefined) => {
+      const seen = context ? JSON.stringify([context.workspaceId ?? null, context.branch, context.displayName]) : 'none'
+      if (seen !== focusSeen) focusSeq += 1
+      focusSeen = seen
+    }
+    const sameGeneration = (seq: number) => {
+      if (focusSeq !== seq) throw notInWorkspace()
+    }
+    /**
+     * The focus read once more, after every wait of a check and right before `editor.open`: a
+     * focus that moved while the CLI or the host answered, or a focus change Orca announced while
+     * this read waited on `workspace.readContext` and `workspace.list`, refuses the open.
+     */
+    const stillFocused = async (focused: FocusedWorkspace, seq: number): Promise<FocusedWorkspace> => {
+      sameGeneration(seq)
       const now = await tracker.focusedWorkspace()
-      if (!now || focusKey(now) !== focusKey(focused) || now.hostId !== focused.hostId) throw notInWorkspace()
+      sameGeneration(seq)
+      if (
+        !now ||
+        focusKey(now) !== focusKey(focused) ||
+        now.ref.id !== focused.ref.id ||
+        now.contextId !== focused.contextId ||
+        now.hostId !== focused.hostId
+      ) {
+        throw notInWorkspace()
+      }
       return now
+    }
+    /** `editor.open`, only while no focus change came since `seq`: nothing waits between the check and the call. */
+    const openInEditor = (seq: number, workspaceId: string, path: string) => {
+      sameGeneration(seq)
+      return orca.host.call('editor.open', { workspaceId, path })
     }
     const notOneOfItsFiles = () => hostError('not_permitted', 'That file is not one this session wrote')
 
@@ -388,11 +423,17 @@ export function createWorker(deps: WorkerDeps) {
         const next = marks.slice(first + 1).find((m) => !ids.has(m.id))
         const from = Math.max(marks[first]!.at, lo)
         const to = Math.min(next ? next.at : Infinity, hi)
-        if (from <= to) out.push({ parsed, from, to })
+        if (from <= to) out.push({ parsed, from, to, terminal: marks[first]!.terminal ?? null })
       }
       return out
     }
     const inScope = (at: number, scope: Pick<DispatchScope, 'from' | 'to'>) => at >= scope.from && at <= scope.to
+    /** A hook detection made in the terminal of the worker a dispatch scope belongs to, within that scope. */
+    const hookOfDispatch = (hook: HookShot, scopes: readonly DispatchScope[]) =>
+      !!hook.terminalId &&
+      scopes.some(
+        (scope) => scope.terminal !== null && sameTerminal(hook.terminalId!, scope.terminal) && inScope(hook.at, scope)
+      )
 
     /**
      * A worker workspace's own convention folders: by its workspace name and folder name, never its
@@ -477,8 +518,10 @@ export function createWorker(deps: WorkerDeps) {
               .filter((image) => inScope(image.at, scope))
               .map((image) => ({ ...image, source: 'transcript' as const }))
           ),
+          // A hook detection counts only from the dispatch worker's own terminal, while it ran: another
+          // agent in the same workspace, or one the hook could not place in a terminal, adds nothing.
           ...hooks
-            .filter((h) => h.workspaceId === row.id && inDispatch(h.at))
+            .filter((h) => h.workspaceId === row.id && hookOfDispatch(h, scopes))
             .map((h) => ({ path: h.path, at: h.at, source: 'hook' as const }))
         ]
         const seen = collectDetectedShots(images, workerFolder, deps.env.home, probe, platform)
@@ -769,12 +812,14 @@ export function createWorker(deps: WorkerDeps) {
 
     orca.panels.handle('file.open', async ({ key: asked, path, worker }) => {
       if (typeof path !== 'string' || !path || path.length > 4096) throw notOneOfItsFiles()
+      // Taken before the first focus read: any focus change from here on refuses the open.
+      const seq = focusSeq
       const session = await focusedSession(asked)
       if (!session) throw notInWorkspace()
       const { focused, key } = session
       if (worker !== undefined && worker !== null) {
         if (typeof worker !== 'string' || worker.length > 200) throw notOneOfItsFiles()
-        return openWorkerFile(focused, key, worker, path)
+        return openWorkerFile(focused, key, worker, path, seq)
       }
       // Only a file the panel was shown in this session's Deliverables, and only while it is the file it was then.
       const listed = approvedFiles.get(`${focusKey(focused)}|${key}`)?.get(path)
@@ -793,7 +838,7 @@ export function createWorker(deps: WorkerDeps) {
         ) {
           throw notInWorkspace()
         }
-        await stillFocused(focused)
+        await stillFocused(focused, seq)
         const files = workspaceFiles(tracker.transcript(key)?.files ?? [], now.ref.path, deps.env.platform)
         if (!files.some((f) => f.path === path)) throw notOneOfItsFiles()
         if (workspaceFileIdentity(now.ref.path, path, deps.env.platform) !== listed) throw notOneOfItsFiles()
@@ -801,11 +846,11 @@ export function createWorker(deps: WorkerDeps) {
       if (!focused.ref.id) throw notOneOfItsFiles()
       await verify()
       try {
-        await orca.host.call('editor.open', { workspaceId: focused.ref.id, path })
+        await openInEditor(seq, focused.ref.id, path)
       } catch (error) {
-        if (!focused.contextId || focused.contextId === focused.ref.id) throw error
+        if (!focused.contextId || focused.contextId === focused.ref.id || focusSeq !== seq) throw error
         await verify()
-        await orca.host.call('editor.open', { workspaceId: focused.contextId, path })
+        await openInEditor(seq, focused.contextId, path)
       }
       return { opened: true }
     })
@@ -820,7 +865,8 @@ export function createWorker(deps: WorkerDeps) {
       focused: FocusedWorkspace,
       key: string,
       worker: string,
-      path: string
+      path: string,
+      seq: number
     ): Promise<{ opened: boolean }> => {
       const listed = approvedWorkerFiles.get(`${focusKey(focused)}|${key}`)?.get(`${worker}\n${path}`)
       if (!listed) throw notOneOfItsFiles()
@@ -858,7 +904,7 @@ export function createWorker(deps: WorkerDeps) {
         if (!row || !isLocalHost(row.hostId) || !samePath(row.path, listed.root, platform)) throw notOneOfItsFiles()
         // The CLI and the host took time to answer: the focus may have moved meanwhile. Nothing
         // waits between this read and `editor.open`, only the file checks below.
-        await stillFocused(focused)
+        await stillFocused(focused, seq)
         const touches = dispatchScopes(place, listed.root).flatMap((scope) =>
           scope.parsed.files.filter((f) => inScope(f.at, scope))
         )
@@ -866,18 +912,16 @@ export function createWorker(deps: WorkerDeps) {
         if (workspaceFileIdentity(listed.root, path, platform) !== listed.identity) throw notOneOfItsFiles()
       }
       await verify()
-      await orca.host.call('editor.open', { workspaceId: listed.workspaceId, path })
+      await openInEditor(seq, listed.workspaceId, path)
       return { opened: true }
     }
 
     // Compact questions, oldest first, within the answer; the total and a truncation flag tell the
     // panel how many wait when they do not all fit, so none goes missing in silence.
     orca.panels.handle('bots.overview', async (input) =>
-      within(
-        fitOverview(
-          await bots.overview(
-            Boolean(input && typeof input === 'object' && (input as { force?: unknown }).force === true)
-          )
+      overviewAnswer(
+        await bots.overview(
+          Boolean(input && typeof input === 'object' && (input as { force?: unknown }).force === true)
         )
       )
     )
@@ -1046,7 +1090,8 @@ export function createWorker(deps: WorkerDeps) {
     statusSoon()
 
     // ---- events ----
-    orca.events.on('workspace.changed', () => {
+    orca.events.on('workspace.changed', (event) => {
+      noteFocus(event?.context)
       focusCache = null
       postSoon('sessions.changed', 'workspace')
     })

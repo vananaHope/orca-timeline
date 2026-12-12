@@ -318,6 +318,7 @@ code.dname, .dname .dhash { font: 600 11px var(--orca-font-mono, monospace); col
 .milestone.bad .mile { color: var(--danger); }
 .milestone.ask .mile { color: var(--ask); }
 .mtext { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mnote { padding: 1px 4px 2px; font-size: 12px; line-height: 17px; color: var(--orca-foreground); white-space: pre-wrap; overflow-wrap: anywhere; }
 .live-tag { flex: none; font: 700 9px/1.5 var(--orca-font-sans); padding: 0 5px; border-radius: 999px; color: var(--ok); background: color-mix(in srgb, var(--ok) 16%, transparent); text-transform: uppercase; margin-left: 6px; }
 .src-tag { display: inline-block; margin-left: 5px; font: 600 9.5px/1.5 var(--orca-font-sans); padding: 0 5px; border-radius: 3px; background: color-mix(in srgb, var(--agy) 14%, transparent); color: var(--orca-foreground); vertical-align: 1px; max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .src-tag.gone { background: var(--orca-muted); color: var(--soft); text-decoration: line-through; }

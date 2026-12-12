@@ -51,10 +51,14 @@ type Entry = { at: number; turn?: Turn; shot?: Shot; commit?: CommitRef; milesto
 /** A worker's `worker_done` mail and the CLI's record of that worker finishing are one event when this close. */
 export const SAME_EVENT_MS = 10 * 60 * 1000
 
-/** A turn that is one `worker_done` mail alone: one mail line, nothing typed around it. */
+/**
+ * A turn that is one `worker_done` mail alone: its mail line and at most the first line of its
+ * body, nothing typed before or after it (a sentence the person added after the payload stays).
+ */
 function soloMail(t: Turn): boolean {
   if (t.role !== 'user' || t.mail?.kind !== 'worker_done' || !t.dispatchId) return false
-  return (t.text.match(/^✉ /gm) ?? []).length === 1 && t.text.startsWith('✉ ')
+  const lines = t.text.split('\n').filter((line) => line.trim())
+  return t.text.startsWith('✉ ') && lines.length <= 2 && (t.text.match(/^✉ /gm) ?? []).length === 1
 }
 
 /**

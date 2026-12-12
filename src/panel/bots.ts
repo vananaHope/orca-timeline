@@ -81,6 +81,16 @@ export function answerDraftKey(q: Pick<BotQuestion, 'id' | 'eventId' | 'since'>)
   return JSON.stringify([q.id, q.eventId ?? `at:${q.since}`])
 }
 
+/**
+ * What a mail turn holds besides the mail line and the first line of its body: words the person
+ * added (after the payload, or a second mail's line), shown under the row so nothing is hidden
+ * behind it. Null when the turn is the mail alone.
+ */
+export function mailExtra(text: string): string | null {
+  const lines = text.split('\n').filter((line) => line.trim())
+  return lines.length > 2 ? lines.slice(2).join(' ') : null
+}
+
 /** `? 2 needs you · 3 workers` for the Bots & Workers tab and the strip. */
 export function botsLine(overview: BotsOverview | null): string | null {
   if (!overview?.available) return null

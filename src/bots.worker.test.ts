@@ -19,6 +19,7 @@ import {
   T0,
   WORK_CHAT,
   WORKER_DISPATCH,
+  WORKER_SESSION,
   workerPreamble,
   write,
   writeBotHome,
@@ -758,13 +759,31 @@ test('bot mode: a shared project folder’s shots are never a worker’s; its ho
   } = setup({
     storage: (ws) => ({
       hookShots: [
-        { path: join(ws, 'shots', 'hooked.png'), at: T0 + 8 * 60_000, workspaceId: 'wl-worker', terminalId: null },
-        { path: join(ws, 'shots', 'early.png'), at: T0 - 60 * 60_000, workspaceId: 'wl-worker', terminalId: null }
+        {
+          path: join(ws, 'shots', 'hooked.png'),
+          at: T0 + 8 * 60_000,
+          workspaceId: 'wl-worker',
+          terminalId: WORKER_SESSION
+        },
+        {
+          path: join(ws, 'shots', 'early.png'),
+          at: T0 - 60 * 60_000,
+          workspaceId: 'wl-worker',
+          terminalId: WORKER_SESSION
+        },
+        // The same workspace and time, another agent's terminal, or a terminal the hook could not tell.
+        {
+          path: join(ws, 'shots', 'other-agent.png'),
+          at: T0 + 8 * 60_000,
+          workspaceId: 'wl-worker',
+          terminalId: 'orca_session_id:00000000-0000-4000-8000-0000000000d9'
+        },
+        { path: join(ws, 'shots', 'no-terminal.png'), at: T0 + 8 * 60_000, workspaceId: 'wl-worker', terminalId: null }
       ]
     })
   })
-  write(join(wsWorker, 'shots', 'hooked.png'), png())
-  write(join(wsWorker, 'shots', 'early.png'), png())
+  for (const name of ['hooked', 'early', 'other-agent', 'no-terminal'])
+    write(join(wsWorker, 'shots', `${name}.png`), png())
   // `~/screenshots/app` is every checkout of the project's: a shot there while the worker ran is not its own.
   const shared = write(join(box.root, 'screenshots', 'app', 'shared-during.png'), png())
   utimesSync(shared, new Date(T0 + 10 * 60_000), new Date(T0 + 10 * 60_000))
@@ -775,6 +794,8 @@ test('bot mode: a shared project folder’s shots are never a worker’s; its ho
     assert.ok(!names.includes('shared-during.png'), `the project folder is shared: ${names.join(', ')}`)
     assert.ok(names.includes('hooked.png'), names.join(', '))
     assert.ok(!names.includes('early.png'), 'a hook shot from before the dispatch is not its own')
+    assert.ok(!names.includes('other-agent.png'), 'another terminal’s hook shot in the same workspace and time')
+    assert.ok(!names.includes('no-terminal.png'), 'a hook shot with no terminal')
     assert.ok(names.includes('export-after.png'), 'the dispatch’s own transcript names it')
   } finally {
     await worker.deactivate()
@@ -858,6 +879,49 @@ test('bot mode: a paired host’s folder that looks like a bot home is never tak
     assert.equal(helper?.workspaceId, null, 'no remote row as the bot’s home')
     assert.equal(overview.questions[0]?.workspaceId, null)
     assert.ok(!host.callsOf('agents.list').some((c) => (c as { workspaceId?: string }).workspaceId === 'wl-remote'))
+  } finally {
+    await worker.deactivate()
+    box.dispose()
+  }
+})
+
+test('bot mode: a focus change announced while the last focus read waits on workspace.list refuses the open', async () => {
+  const { box, rows, host, worker: w } = setup()
+  const worker = await mountWorker({ default: w.activate, deactivate: w.deactivate }, { host })
+  /** Set to make the next `workspace.list` announce a focus change before it answers. */
+  let announce = false
+  host.respond('workspace.list', async () => {
+    if (announce) {
+      announce = false
+      // Delivered while this answer is still pending; the answer comes after the worker saw it.
+      const seen = Promise.resolve().then(() =>
+        worker.emit('workspace.changed', {
+          context: { workspaceId: 'wl-code', branch: 'main', displayName: 'code', terminals: [] }
+        })
+      )
+      await Promise.race([seen, new Promise((resolve) => setTimeout(resolve, 200))])
+    }
+    return { workspaces: rows, truncated: false }
+  })
+  const open = (input: { path: string; worker: string }) =>
+    worker.request('file.open', { key: 'claude:chat-session', ...input })
+  try {
+    await worker.request('sessions.list')
+    await worker.request('session.deliverables', { key: 'claude:chat-session' })
+    assert.deepEqual(await open({ path: 'src/export.ts', worker: WORKER_DISPATCH }), { opened: true })
+    const opened = host.callsOf('editor.open').length
+    // The focus reads still give the bot home (the change landed while they waited): refused all the same.
+    announce = true
+    await assert.rejects(open({ path: 'src/export.ts', worker: WORKER_DISPATCH }), /not in the focused workspace/)
+    assert.equal(host.callsOf('editor.open').length, opened, 'nothing opened')
+    // Focus back on the bot home, then only a terminal of it renamed: no focus change, it opens.
+    await worker.emit('workspace.changed', {
+      context: { workspaceId: 'wl-bot', branch: '', displayName: 'helper', terminals: [] }
+    })
+    await worker.emit('workspace.changed', {
+      context: { workspaceId: 'wl-bot', branch: '', displayName: 'helper', terminals: [{ id: 't1', title: 'renamed' }] }
+    })
+    assert.deepEqual(await open({ path: 'src/export.ts', worker: WORKER_DISPATCH }), { opened: true })
   } finally {
     await worker.deactivate()
     box.dispose()

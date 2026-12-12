@@ -4,6 +4,7 @@ import {
   answerDraftKey,
   botsLine,
   isPullUrl,
+  mailExtra,
   mailLine,
   milestoneTone,
   questionsNote,
@@ -138,6 +139,15 @@ test('bot timeline: a turn bundling several mails or the person’s words is nev
   assert.deepEqual(
     withoutDoubledMail([solo('one', 20)], [settledA, settledA2]).map((t) => t.id),
     ['one']
+  )
+  // The person's sentence after the mail (kept by the cleaning below its line): never hidden.
+  const after: Turn = {
+    ...solo('after', 20),
+    text: '✉ worker_done · 11111111: Done\nBuilt it.\nAlso check the dark theme.'
+  }
+  assert.deepEqual(
+    withoutDoubledMail([after], [settledA]).map((t) => t.id),
+    ['after']
   )
   // One mail, one milestone: hidden; a mail naming another task's dispatch stays.
   assert.deepEqual(
@@ -278,4 +288,13 @@ test('bot panel: the question count is the whole total, with a note when not all
   assert.equal(waitingCount(whole), '1')
   assert.equal(questionsNote(whole), null)
   assert.equal(waitingCount(base), null)
+})
+
+test('bot panel: words added after a mail show under its row; the mail alone adds nothing', () => {
+  assert.equal(mailExtra('✉ worker_done · 11111111: Done\nBuilt it.'), null)
+  assert.equal(mailExtra('✉ worker_done · 11111111: Done'), null)
+  assert.equal(
+    mailExtra('✉ worker_done · 11111111: Done\nBuilt it.\nAlso check the dark theme.'),
+    'Also check the dark theme.'
+  )
 })

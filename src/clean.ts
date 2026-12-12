@@ -65,6 +65,23 @@ function noticeEnd(text: string, start: number): number {
   return line === -1 ? text.length : line
 }
 
+/**
+ * A mail's body split where Orca's own notices end: the mail (with its notices) and what follows
+ * the last of them, which Orca never writes. A body with no notice is all mail.
+ */
+function splitAfterNotices(body: string): { mail: string; after: string } {
+  let end = -1
+  MAIL_NOTICE_START_RE.lastIndex = 0
+  for (let m = MAIL_NOTICE_START_RE.exec(body); m; m = MAIL_NOTICE_START_RE.exec(body)) {
+    if (m.index < end) continue
+    end = noticeEnd(body, m.index)
+    MAIL_NOTICE_START_RE.lastIndex = end
+  }
+  if (end < 0) return { mail: body, after: '' }
+  // A closing separator line is the mail's frame, not words.
+  return { mail: body.slice(0, end), after: body.slice(end).replace(/^[ \t]*[─━—–\-=]{3,}[ \t]*$/gm, '') }
+}
+
 function stripNotices(text: string, start: RegExp = NOTICE_START_RE): string {
   let out = ''
   let from = 0
@@ -100,6 +117,8 @@ export function soloWorkerDone(text: string): { dispatchId: string | null; taskI
   if (header[2]!.trim() !== 'worker_done') return null
   if (cleanMessage(normalized.slice(0, header.index))) return null
   const body = normalized.slice(header.index + header[0].length)
+  // Words written after the mail's payload are the person's: such a prompt is not the mail alone.
+  if (cleanMessage(splitAfterNotices(body).after)) return null
   const at = body.search(PAYLOAD_RE)
   const payload = at < 0 ? '' : body.slice(at, at + 8000)
   return {
@@ -128,7 +147,10 @@ export function compressAgentMail(text: string): string {
   if (before) parts.push(before)
   headers.forEach((header, i) => {
     const end = i + 1 < headers.length ? headers[i + 1]!.index : text.length
-    const body = stripNotices(text.slice(header.index + header[0].length, end), MAIL_NOTICE_START_RE)
+    // Words after the mail's last notice (`[Payload: …]`) are the person's, not the mail's: kept whole.
+    const { mail, after } = splitAfterNotices(text.slice(header.index + header[0].length, end))
+    const body = stripNotices(mail, MAIL_NOTICE_START_RE)
+    const added = stripNotices(after).trim()
     const lines = body
       .split('\n')
       .map((line) => line.trim())
@@ -137,6 +159,7 @@ export function compressAgentMail(text: string): string {
     const first = lines.find((line) => !MAIL_META_RE.test(line)) ?? ''
     const head = `✉ ${header[2]!.trim()} · ${senderName(header[1]!)}${subject ? `: ${subject}` : ''}`
     parts.push(first && first !== subject ? `${head}\n${first}` : head)
+    if (added) parts.push(added)
   })
   return parts.join('\n')
 }

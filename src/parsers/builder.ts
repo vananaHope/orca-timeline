@@ -22,6 +22,9 @@ import {
 import type { AgentKind, IssueRef, LinkRef, Progress, Turn } from '../protocol.ts'
 import { redact } from '../redact.ts'
 
+/** A dispatch a prompt handed the session, when, and the worker's own Orca session (`orca_session_id:…`). */
+export type DispatchMark = { id: string; at: number; terminal?: string }
+
 export type ParsedTranscript = {
   agent: AgentKind
   sessionId: string
@@ -38,7 +41,7 @@ export type ParsedTranscript = {
    * The Orca dispatches this session was given, from the worker preamble of its prompts
    * (`--dispatch-id ctx_…`), oldest first: which part of a worker's transcript is which dispatch.
    */
-  dispatches?: { id: string; at: number }[]
+  dispatches?: DispatchMark[]
   /** User prompts in the parsed range; a huge file's tail holds only its newest ones. */
   userPromptCount: number
   /** Epoch ms of each user prompt in the parsed range, oldest first (0 when unknown). */
@@ -145,30 +148,49 @@ const LEADING_BLOCKS_RE = /^(?:\s*<([\w-]{1,40})(?:\s[^>]*)?>[\s\S]*?<\/\1\s*>)+
 const PREAMBLE_OPENING_RE = /^You are working inside Orca, a multi-agent IDE\. You are a dispatched worker\.$/m
 const PREAMBLE_TASK_RE = new RegExp(`^Your task ID is: (${TASK})[ \\t]*$`, 'm')
 
+/** Orca's worker preamble ends at this line; the task follows it. */
+const PREAMBLE_TASK_MARKER_RE = /^=== TASK ===[ \t]*$/m
+/** How far into a prompt the preamble's header (everything before `=== TASK ===`) may reach. */
+const PREAMBLE_HEADER_CHARS = 8000
+const PREAMBLE_SESSION_RE = /^Your Orca session ID is: (orca_session_id:[\w-]{1,100})[ \t]*$/m
+
+/** What Orca's worker preamble hands a session: its dispatch, its task, and its own Orca session (terminal). */
+export type WorkerPreamble = { dispatchId: string; taskId: string; session: string | null }
+
 /**
- * The dispatch ids Orca's worker preamble hands a session, in order. Only the preamble as Orca
- * writes it counts: its opening line at the very start of the prompt, its `Your task ID is:` line,
- * and an `orca orchestration` command line giving that same task and `--dispatch-id ctx_…`. Words
- * that only mention a dispatch, a flag or an id anywhere else hand nothing.
+ * Orca's worker preamble, when a prompt opens with it. Only its header counts, the part before
+ * the `=== TASK ===` line: the opening line at the very start of the prompt, the `Your task ID is:`
+ * line, and the `orca orchestration` command lines giving that same task and one `--dispatch-id`.
+ * The task below the header, whatever it quotes (commands, code blocks, another preamble), hands
+ * nothing; a header naming two dispatches is no preamble. Words that only mention a dispatch, a
+ * flag or an id anywhere else hand nothing.
  */
-export function preambleDispatchIds(text: string): string[] {
+export function workerPreambleOf(text: string): WorkerPreamble | null {
   const head = text
     .replace(/^\uFEFF/, '')
     .replace(LEADING_BLOCKS_RE, '')
     .trimStart()
   const opening = PREAMBLE_OPENING_RE.exec(head)
-  if (!opening || opening.index > 0) return []
-  const task = PREAMBLE_TASK_RE.exec(head.slice(0, PREAMBLE_HEAD_CHARS))?.[1]
-  if (!task) return []
+  if (!opening || opening.index > 0) return null
+  const marker = PREAMBLE_TASK_MARKER_RE.exec(head)
+  if (!marker || marker.index > PREAMBLE_HEADER_CHARS) return null
+  const header = head.slice(0, marker.index)
+  const taskId = PREAMBLE_TASK_RE.exec(header.slice(0, PREAMBLE_HEAD_CHARS))?.[1]
+  if (!taskId) return null
   const command = new RegExp(
-    `^[ \\t]*orca orchestration [a-z-]+ .*--task-id ${task} --dispatch-id (${ID})(?=[ \\t]|$)`,
+    `^[ \\t]*orca orchestration [a-z-]+ .*--task-id ${taskId} --dispatch-id (${ID})(?=[ \\t]|$)`,
     'gm'
   )
-  const out: string[] = []
-  for (const m of head.matchAll(command)) {
-    if (!out.includes(m[1]!)) out.push(m[1]!)
-  }
-  return out
+  const ids = new Set([...header.matchAll(command)].map((m) => m[1]!))
+  if (ids.size !== 1) return null
+  const session = PREAMBLE_SESSION_RE.exec(header.slice(0, PREAMBLE_HEAD_CHARS))?.[1] ?? null
+  return { dispatchId: [...ids][0]!, taskId, session }
+}
+
+/** The dispatch Orca's worker preamble hands a session (see `workerPreambleOf`), or none. */
+export function preambleDispatchIds(text: string): string[] {
+  const preamble = workerPreambleOf(text)
+  return preamble ? [preamble.dispatchId] : []
 }
 
 /** The dispatch an agent mail's `[Payload: {…}]` reports on, or null. */
@@ -263,7 +285,7 @@ export class TurnBuilder {
   userPromptCount = 0
   readonly promptTimes: number[] = []
   firstPrompt: string | null = null
-  readonly dispatches: { id: string; at: number }[] = []
+  readonly dispatches: DispatchMark[] = []
   startedAt: number | null = null
   updatedAt: number | null = null
 
@@ -327,8 +349,13 @@ export class TurnBuilder {
     const solo = soloWorkerDone(raw)
     const mailDispatch = solo?.dispatchId ?? null
     if (!solo) {
-      for (const id of preambleDispatchIds(raw)) {
-        if (this.dispatches.length < MAX_DISPATCHES) this.dispatches.push({ id, at })
+      const preamble = workerPreambleOf(raw)
+      if (preamble && this.dispatches.length < MAX_DISPATCHES) {
+        this.dispatches.push({
+          id: preamble.dispatchId,
+          at,
+          ...(preamble.session ? { terminal: preamble.session } : {})
+        })
       }
     }
     this.scan(clean, at)

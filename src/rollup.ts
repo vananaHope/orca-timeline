@@ -18,7 +18,7 @@ import {
   type CliWork,
   type WorkerPlace
 } from './bots.ts'
-import { pageForward } from './budget.ts'
+import { ANSWER_BUDGET_BYTES, pageForward, within } from './budget.ts'
 import { CommandError } from './exec.ts'
 import { cliNotice, type OrcaReader } from './orca-cli.ts'
 import { isBotPath, normalizePath, pathApi } from './paths.ts'
@@ -439,6 +439,23 @@ export function botsSignature(overview: BotsOverview | null): string | null {
     workers: liveWorkers(overview),
     questions: overview.questions.map((q) => [q.bot, q.item, q.eventId, q.since])
   })
+}
+
+/**
+ * The overview as the panel receives it: fitted (`fitOverview`), then cut to the whole answer's
+ * budget (`within`). When that last cut leaves fewer questions than were fitted, or than wait in
+ * all, `questionsTruncated` says so: the count the panel shows stays `questionsTotal`. Pure.
+ */
+export function overviewAnswer(overview: BotsOverview, budget = ANSWER_BUDGET_BYTES): BotsOverview {
+  const fitted = fitOverview(overview)
+  const sent = within(fitted, budget)
+  const total = Math.max(fitted.questionsTotal, overview.questions.length)
+  const cut = sent.questions.length < fitted.questions.length || sent.questions.length < total
+  return {
+    ...sent,
+    questionsTotal: total,
+    questionsTruncated: sent.questionsTruncated || fitted.questionsTruncated || cut
+  }
 }
 
 /** Workers running now, for the status bar. */

@@ -63,13 +63,14 @@ workspace mode, exactly as above. What it adds comes from the `orca` CLI, read-o
   `✓ Claude 완료 · #12 · <report subject>`, `⎇ PR owner/repo#34 · #12`, `✓ #12 완료 · <title>`, `? #12 질문 · …`. A
   worker's own `worker_done` mail is hidden only when it stands alone in its prompt and pairs one to one with the
   milestone of that same worker (the dispatch named in the mail's payload); a prompt bundling several mails, or
-  words of yours, always shows. A press opens the details with
+  words of yours (before the mail or after its payload, which stay in the turn), always shows. A press opens the details with
   the report, the pull request and the worker's workspace and branch, and **Open workspace** / **Open PR** /
   **Copy**.
 - **Deliverables** gather the chat's workers, tied to it by chat and dispatch ids (never by a chat title another
   chat may share), and only what each did for its dispatch (the transcript Orca's worker preamble handed the dispatch to, in
-  the time it ran; a prompt that only mentions a dispatch id hands nothing): their shots (from that transcript, the
-  hook in the worker's workspace, or the worker's own screenshot folder, never the project folder every checkout
+  the time it ran; only the preamble's header counts, so a prompt or a task that only mentions or quotes a dispatch
+  id hands nothing): their shots (from that transcript, the
+  hook in the worker's own terminal, or the worker's own screenshot folder, never the project folder every checkout
   shares) (one large, or two in the compare slider), the files they
   wrote (tagged with the worker; open in an editor in the worker's workspace, or copy the path), their commits, and
   the pull requests with the merge commit found in a registered repository (**Open PR** opens only
@@ -164,7 +165,7 @@ The plugin runs as a `trusted-worker` (its own Node process with your user accou
   transcripts, before it is cut. A worker's file is opened only after the same checks as above, plus, read again
   from the CLI with no cache: the same bot and chat, the chat still links that worker's dispatch, and the worker
   still works in the same workspace (same id and path); a CLI that cannot answer refuses it. The focus is read once
-  more right before the editor opens. A failed CLI run shows a short fixed sentence, never its output, a path or
+  more right before the editor opens, and a focus change Orca announces at any point of the request refuses it. A failed CLI run shows a short fixed sentence, never its output, a path or
   an argument. A worker's shots get an id only after its dispatch filters keep them, and only while each is still the
   file first checked (same device, inode, size and time), tied to the focused bot home; a comparison may name
   only shots the same workspace and session listing showed.
