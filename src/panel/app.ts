@@ -4,8 +4,15 @@ import { h, icon, openExternal } from '../ui/dom'
 import { ago, clock, stamp } from '../ui/format'
 import { fillThumb, loadImage } from '../ui/images'
 import { createSlider, type Slider } from '../ui/slider'
-import { canSummarize, isFrameVisible, loadSessionParts, TimelineRefreshGate, type PanelView } from './refresh'
-import { agentName, buildTimeline, mergeTurnPages, ZOOM_LEVELS, type TimelineItem } from './timeline'
+import {
+  canSummarize,
+  isFrameVisible,
+  loadSessionParts,
+  PairLoadGate,
+  TimelineRefreshGate,
+  type PanelView
+} from './refresh'
+import { agentName, buildTimeline, joinOlderPage, refreshTimeline, ZOOM_LEVELS, type TimelineItem } from './timeline'
 
 type State = {
   tab: 'timeline' | 'shots'
@@ -157,13 +164,8 @@ async function loadSession(forceSummary = false) {
   if (seq !== sessionSeq) return
   const timeline = loaded.timeline
   if (timeline) {
-    const previous = state.timeline
-    // Older turns the person loaded stay below the refreshed newest page.
-    const keepOlder =
-      previous !== null && previous.session?.key === key && previous.turns.length > timeline.turns.length
-    state.timeline = keepOlder
-      ? { ...timeline, turns: mergeTurnPages(previous.turns, timeline.turns), olderCursor: previous.olderCursor }
-      : timeline
+    // Older turns the person loaded stay below the refreshed newest page, while the transcript window is the same.
+    state.timeline = refreshTimeline(state.timeline, timeline, key)
   } else {
     state.error = message(loaded.timelineError)
   }
@@ -182,7 +184,10 @@ async function loadOlderTurns() {
   try {
     const older = await orca.plugin.request('session.timeline', { key, before: data.olderCursor })
     if (state.selectedKey !== key || state.timeline !== data) return
-    state.timeline = { ...data, turns: mergeTurnPages(older.turns, data.turns), olderCursor: older.olderCursor }
+    const joined = joinOlderPage(data, older)
+    // The transcript's tail slid since this page was shown: its cursor no longer lines up, so load it again.
+    if (joined) state.timeline = joined
+    else void loadSession()
   } catch (error) {
     toast(`Could not load older turns: ${message(error)}`)
   } finally {
@@ -669,6 +674,8 @@ function timelineView() {
 }
 
 let inlineSlider: { key: string; slider: Slider } | null = null
+/** One load per before/after pair: a failed pair waits for Retry or another pick, never redraws into a new request. */
+const inlineLoads = new PairLoadGate()
 
 function inlineCompare() {
   const { before, after } = state
@@ -680,9 +687,35 @@ function inlineCompare() {
     requestAnimationFrame(() => inlineSlider?.slider.layout())
     return box
   }
+  const status = inlineLoads.stateOf(key)
+  if (status.kind === 'failed') {
+    box.append(
+      h(
+        'div',
+        { class: 'empty' },
+        h('p', null, `Could not load the images: ${status.error}`),
+        h(
+          'button',
+          {
+            class: 'btn',
+            on: {
+              click: () => {
+                inlineLoads.retry(key)
+                render()
+              }
+            }
+          },
+          'Retry'
+        )
+      )
+    )
+    return box
+  }
   box.append(h('div', { class: 'empty' }, 'Loading full-size images…'))
+  if (!inlineLoads.start(key)) return box
   void Promise.all([loadImage(before.id), loadImage(after.id)])
     .then(([b, a]) => {
+      if (!inlineLoads.succeed(key)) return
       if (state.before?.id !== before.id || state.after?.id !== after.id) return
       const now = Date.now()
       inlineSlider = {
@@ -695,7 +728,10 @@ function inlineCompare() {
       }
       render()
     })
-    .catch((error) => toast(`Could not load the images: ${message(error)}`))
+    .catch((error) => {
+      // Shown in place with a Retry button; drawing again does not ask for the pair again.
+      if (inlineLoads.fail(key, message(error))) render()
+    })
   return box
 }
 

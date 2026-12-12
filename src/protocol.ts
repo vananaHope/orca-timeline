@@ -102,6 +102,11 @@ export type TimelineData = {
   totalTurns: number
   /** Only the end of a very large transcript was read. */
   truncated: boolean
+  /**
+   * Where in the transcript file the parsed turns start (bytes). `olderCursor` counts turns from
+   * there: when it changes (the tail of a huge file slid), older pages loaded before do not join on.
+   */
+  window: number
 }
 
 export type ActiveAgent = {

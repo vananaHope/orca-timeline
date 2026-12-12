@@ -41,7 +41,15 @@ function identity(stat: BigIntStats): string {
   return `${stat.dev}:${stat.ino}`
 }
 
-type CheckedImage = { real: string; identity: string; size: number; mtimeMs: number }
+/**
+ * The file's content version: size and modification time to the nanosecond. A screenshot written
+ * again at the same path keeps its inode but not its version.
+ */
+function contentVersion(stat: BigIntStats): string {
+  return `${stat.size}:${stat.mtimeNs}`
+}
+
+type CheckedImage = { real: string; identity: string; version: string; size: number; mtimeMs: number }
 
 /**
  * The image at `file` when it is a plain image file reached through no link or junction (see
@@ -56,7 +64,7 @@ export function inspectImage(file: string, platform: NodeJS.Platform = process.p
     if (size === 0 || size > MAX_IMAGE_BYTES) return null
     if (hasUntrustedLink(file, platform)) return null
     const real = realpathSync.native(file)
-    return { real, identity: identity(stat), size, mtimeMs: Number(stat.mtimeMs) }
+    return { real, identity: identity(stat), version: contentVersion(stat), size, mtimeMs: Number(stat.mtimeMs) }
   } catch {
     return null
   }
@@ -67,6 +75,8 @@ type Approved = {
   path: string
   real: string
   identity: string
+  /** The content version approved: a file written again gets a new id, so no cache shows the old image. */
+  version: string
   /** Workspaces whose listing showed this image: a panel may read it only while one of them is focused. */
   workspaces: Set<string>
   /** The listings that approved it and are still being built or were answered last. */
@@ -134,14 +144,17 @@ export class ShotRegistry {
     return { approve: (file) => this.approve(file, workspace, batch) }
   }
 
-  /** Approves an image file: its id (the same while the file stays the same), size and time, or null. */
+  /**
+   * Approves an image file: its id, size and time, or null. The id stays while the file and its
+   * content stay the same; a file replaced or written again at the same path gets a new one.
+   */
   approve(file: string, workspace = '', batch: number = this.batch): ApprovedImage | null {
     const checked = inspectImage(file, this.platform)
     if (!checked) return null
     const key = normalizePath(checked.real, this.platform)
     const knownId = this.byPath.get(key)
     const known = knownId ? this.byId.get(knownId) : undefined
-    if (known && known.identity === checked.identity) {
+    if (known && known.identity === checked.identity && known.version === checked.version) {
       // Most recently listed last, so the oldest go first when the registry is full.
       this.byId.delete(known.id)
       this.byId.set(known.id, known)
@@ -157,6 +170,7 @@ export class ShotRegistry {
       path: file,
       real: checked.real,
       identity: checked.identity,
+      version: checked.version,
       workspaces: new Set(workspace ? [workspace] : []),
       batches: new Set([batch])
     })
@@ -506,6 +520,7 @@ export function readImageChunk(
   const same =
     checked !== null &&
     checked.identity === approved.identity &&
+    checked.version === approved.version &&
     normalizePath(checked.real, platform) === normalizePath(approved.real, platform)
   if (!same) throw fail('action_failed', 'image changed or not found')
   let fd: number
@@ -516,7 +531,8 @@ export function readImageChunk(
   }
   try {
     const stat = fstatSync(fd, { bigint: true })
-    if (!stat.isFile() || identity(stat) !== approved.identity)
+    // Same file, same content: chunks of one image never come from two versions of it.
+    if (!stat.isFile() || identity(stat) !== approved.identity || contentVersion(stat) !== approved.version)
       throw fail('action_failed', 'image changed or not found')
     const size = Number(stat.size)
     if (size > MAX_IMAGE_BYTES) throw fail('too_large', 'image too large')

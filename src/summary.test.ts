@@ -220,7 +220,8 @@ function parsed(promptCount: number): ParsedTranscript {
     startedAt: 0,
     updatedAt: 1,
     truncated: false,
-    bytes: 0
+    bytes: 0,
+    tailStart: 0
   }
 }
 

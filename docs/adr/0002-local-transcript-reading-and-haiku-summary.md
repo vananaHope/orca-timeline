@@ -15,7 +15,7 @@
   - 한 턴의 도구 호출은 32개까지 싣고 나머지는 `+N more` 한 줄로 줄이며, 도구 이름은 64자에서 자른다.
   - Antigravity: Orca 데이터 폴더의 `agy-sessions/<hash>/brain/<id>/.system_generated/logs/transcript.jsonl`. 워크스페이스는 같은 `<hash>`의 `jetbox_summaries_proto.pb`(protobuf)에서 대화별 `file:///` 폴더를 꺼내 매칭하고, 제목은 `annotations/<id>.pbtxt`.
   - `history:read`와 `agents.list`는 제목·실행 상태·터미널을 보태는 데만 쓰고, 같은 `agent:sessionId`로 합친다.
-  - 24 MiB를 넘는 트랜스크립트는 끝 24 MiB로 턴을 만들고, 앞부분(`min(2 MiB, 파일 크기)`)을 따로 읽어 첫 프롬프트·시작 시각·cwd를 보존한다.
+  - 24 MiB를 넘는 트랜스크립트는 끝 24 MiB로 턴을 만들고, 앞부분(`min(2 MiB, 파일 크기)`)을 따로 읽어 첫 프롬프트·시작 시각·cwd를 보존한다. 턴 id는 역할과 시작 시각으로 만들어(같은 값이 겹치면 순번을 붙임) 꼬리가 밀려도 같은 턴은 같은 id다. 타임라인 응답은 파싱한 꼬리의 시작 바이트(`window`)를 함께 주고, 패널은 `window`가 같을 때만 앞서 불러온 이전 턴 페이지를 이어 붙인다. 다르면 새 첫 페이지부터 다시 보여 준다(이전 턴 커서는 꼬리 기준 순번이기 때문).
 - **워크스페이스 소속 검증**: `session.timeline`·`session.summary`·`shots.list`는 요청마다 지금 포커스된 워크스페이스의 세션 목록에 그 키가 있는지 확인하고, 없으면 거부한다(Shot 목록은 그 세션의 트랜스크립트 이미지를 빼고 워크스페이스 것만 준다). 포커스는 요청 시작 때 한 번만 읽고, 세션 확인과 이미지 승인 모두 그 스냅샷을 쓴다. 그래서 요청 도중 포커스가 바뀌어도 A의 트랜스크립트 이미지가 B 소속으로 승인되지 않는다. `agent.tool.after` 훅 이미지는 Orca가 알려 준 `workspaceId`가 `workspace.list`에 있는 경우에만 기록하고, 그 워크스페이스에서만 보인다.
 - **봇 격리**: 세션의 기록 폴더가 `~/.orca/bots/<봇>` 아래이면 그 봇 폴더 자체를 포커스했을 때만 보인다. Antigravity 대화는 첫 번째 폴더를 그 대화의 집으로 보고, 봇 대화가 다른 폴더를 함께 신뢰해도 일반 워크스페이스에 섞지 않는다.
 - **요약 엔진은 `claude -p --model haiku`로 고정한다.** 사용자가 이미 로그인한 Claude Code를 재사용해 플러그인에 키·네트워크 코드가 없다. 검증된 절대 경로 실행 파일만 쓰고(Windows는 `claude.exe`만, `.cmd` 셸 불가), `windowsHide`, 셸 없이 `execFile`, 프롬프트는 stdin으로 넘긴다. `--no-session-persistence --tools "" --strict-mcp-config`와 임시 작업 폴더로 요약 실행이 도구를 쓰거나 타임라인에 새 세션으로 남지 않게 한다.

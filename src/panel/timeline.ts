@@ -1,5 +1,5 @@
 // Builds the drawn timeline from turns and shots. Pure: unit-tested in Node.
-import type { Shot, Turn } from '../protocol'
+import type { Shot, TimelineData, Turn } from '../protocol'
 import { dayKey, dayLabel, duration } from '../ui/format'
 
 export type TimelineItem =
@@ -110,4 +110,29 @@ export function mergeTurnPages(older: readonly Turn[], newer: readonly Turn[]): 
   const ids = new Set(newer.map((t) => t.id))
   const first = newer[0]?.at ?? Number.POSITIVE_INFINITY
   return [...older.filter((t) => !ids.has(t.id) && t.at <= first), ...newer]
+}
+
+/**
+ * A refreshed newest page of `key`, with the older turns the person loaded kept below it, but
+ * only when both come from the same part of the transcript (`window`): the tail of a huge file
+ * slides as it grows, and turns of an earlier tail would not line up with the new one.
+ */
+export function refreshTimeline(previous: TimelineData | null, next: TimelineData, key: string): TimelineData {
+  const keep =
+    previous !== null &&
+    previous.session?.key === key &&
+    previous.window === next.window &&
+    previous.turns.length > next.turns.length
+  return keep && previous
+    ? { ...next, turns: mergeTurnPages(previous.turns, next.turns), olderCursor: previous.olderCursor }
+    : next
+}
+
+/**
+ * The shown timeline with an older page joined below it, or null when the page comes from
+ * another part of the transcript than the one shown: then the timeline is loaded again instead.
+ */
+export function joinOlderPage(shown: TimelineData, older: TimelineData): TimelineData | null {
+  if (older.window !== shown.window) return null
+  return { ...shown, turns: mergeTurnPages(older.turns, shown.turns), olderCursor: older.olderCursor }
 }

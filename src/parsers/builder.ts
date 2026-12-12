@@ -33,6 +33,11 @@ export type ParsedTranscript = {
   truncated: boolean
   /** The file's size when parsed: it only grows while the session runs. */
   bytes: number
+  /**
+   * The byte offset the parsed turns start at: 0 for a whole file, else the start of the tail read.
+   * The tail of a growing huge file slides, so turns parsed from different offsets are different lists.
+   */
+  tailStart: number
 }
 
 /** Largest transcript the worker parses whole; bigger files are read from their tail. */
@@ -45,17 +50,23 @@ export type TranscriptRead = {
   entries: Record<string, unknown>[]
   head: Record<string, unknown>[] | null
   size: number
+  /** The byte offset of the first line in `entries`. */
+  tailStart: number
 }
 
 export function readTranscript(file: string, maxBytes = MAX_TRANSCRIPT_BYTES, headBytes = HEAD_BYTES): TranscriptRead {
   const size = statSync(file).size
-  if (size <= maxBytes) return { entries: parseJsonlText(readFileSync(file, 'utf8')), head: null, size }
-  let tail = readRange(file, size - maxBytes, maxBytes)
-  tail = tail.slice(tail.indexOf('\n') + 1)
+  if (size <= maxBytes) return { entries: parseJsonlText(readFileSync(file, 'utf8')), head: null, size, tailStart: 0 }
+  const start = size - maxBytes
+  const raw = readRange(file, start, maxBytes)
+  // The first line of the range is cut: the tail starts after it.
+  const cut = raw.indexOf('\n') + 1
+  const tail = raw.slice(cut)
+  const tailStart = start + Buffer.byteLength(raw.slice(0, cut), 'utf8')
   // The head is read in full even when the file is only a byte over the limit.
   const headText = readRange(file, 0, Math.min(headBytes, size))
   // The last line of the head may be cut; parseJsonlText skips it.
-  return { entries: parseJsonlText(tail), head: parseJsonlText(headText), size }
+  return { entries: parseJsonlText(tail), head: parseJsonlText(headText), size, tailStart }
 }
 
 /**
@@ -69,7 +80,7 @@ export function parseTranscriptFile(
   headBytes = HEAD_BYTES
 ): ParsedTranscript {
   const read = readTranscript(file, maxBytes, headBytes)
-  const value = { ...parse(read.entries), bytes: read.size }
+  const value = { ...parse(read.entries), bytes: read.size, tailStart: read.tailStart }
   if (!read.head) return value
   const head = parse(read.head)
   return {
@@ -141,6 +152,8 @@ export const MAX_TOOL_NAME_CHARS = 64
 
 export class TurnBuilder {
   readonly turns: Turn[] = []
+  /** Turns begun per role and time, for ids that do not depend on how many turns came before. */
+  private readonly idCounts = new Map<string, number>()
   private readonly links = new LinkCollector()
   private readonly refs: IssueRef[] = []
   private readonly images = new Map<string, number>()
@@ -155,6 +168,17 @@ export class TurnBuilder {
 
   constructor(agent: AgentKind) {
     this.agent = agent
+  }
+
+  /**
+   * A turn's id from its role and start time (and a count when several share both): the same
+   * turn has the same id whichever part of a huge transcript was parsed, so pages merge safely.
+   */
+  private nextId(role: Turn['role'], at: number): string {
+    const key = `${role === 'user' ? 'u' : 'a'}${Math.round(at)}`
+    const n = this.idCounts.get(key) ?? 0
+    this.idCounts.set(key, n + 1)
+    return n ? `${key}-${n}` : key
   }
 
   private touch(at: number) {
@@ -184,7 +208,7 @@ export class TurnBuilder {
     if (this.firstPrompt === null) this.firstPrompt = preview(redact(clean), 2000)
     this.scan(clean, at)
     this.current = {
-      id: `t${this.turns.length}`,
+      id: this.nextId('user', at),
       role: 'user',
       agent: this.agent,
       at,
@@ -200,7 +224,7 @@ export class TurnBuilder {
     if (!this.current || this.current.role !== 'assistant') {
       this.flush()
       this.current = {
-        id: `t${this.turns.length}`,
+        id: this.nextId('assistant', at),
         role: 'assistant',
         agent: this.agent,
         at,
@@ -274,7 +298,8 @@ export class TurnBuilder {
       startedAt: this.startedAt,
       updatedAt: this.updatedAt,
       truncated: false,
-      bytes: 0
+      bytes: 0,
+      tailStart: 0
     }
   }
 }

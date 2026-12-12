@@ -275,7 +275,8 @@ export function createWorker(deps: WorkerDeps) {
         userPromptCount: parsed?.userPromptCount ?? 0,
         olderCursor: start > 0 ? start : null,
         totalTurns: all.length,
-        truncated: parsed?.truncated ?? false
+        truncated: parsed?.truncated ?? false,
+        window: parsed?.tailStart ?? 0
       }
     })
 

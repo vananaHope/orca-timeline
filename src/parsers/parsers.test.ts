@@ -1,4 +1,4 @@
-import { writeFileSync } from 'node:fs'
+import { appendFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import {
@@ -398,4 +398,49 @@ test('turns: tools per turn are capped, with the rest counted, and long tool nam
   assert.equal(tools.length, MAX_TOOLS_PER_TURN + 1)
   assert.equal(tools.at(-1), '+69 more')
   assert.equal(parsed.turns[2]!.tools[0]!.length, 64, 'a long name is cut')
+})
+
+test('huge transcripts: turn ids stay the same while the tail slides, and never repeat', () => {
+  const box = sandbox()
+  try {
+    const common = { cwd: '/w/app', sessionId: 'slide', isSidechain: false, userType: 'external' }
+    const exchange = (i: number): unknown[] => [
+      {
+        ...common,
+        type: 'user',
+        timestamp: iso(i * 2),
+        message: { role: 'user', content: `prompt ${i} ${'p'.repeat(300)}` }
+      },
+      {
+        ...common,
+        type: 'assistant',
+        timestamp: iso(i * 2 + 1),
+        message: { role: 'assistant', content: [{ type: 'text', text: `answer ${i} ${'a'.repeat(300)}` }] }
+      }
+    ]
+    const file = join(box.root, 'slide.jsonl')
+    writeFileSync(file, jsonl(Array.from({ length: 60 }, (_, i) => exchange(i)).flat()))
+    const parse = () => parseTranscriptFile(file, (e) => parseClaudeEntries(e, 'slide'), 16 * 1024, 2 * 1024)
+    const before = parse()
+    // The session goes on: the 16 KiB tail moves forward, its first turns fall out of it.
+    appendFileSync(file, jsonl(Array.from({ length: 10 }, (_, i) => exchange(60 + i)).flat()))
+    const after = parse()
+    assert.ok(after.tailStart > before.tailStart, 'the parsed window moved')
+    for (const parsed of [before, after]) {
+      const ids = parsed.turns.map((t) => t.id)
+      assert.equal(new Set(ids).size, ids.length, 'ids are unique within a parse')
+    }
+    const byTime = new Map(before.turns.map((t) => [`${t.role}@${t.at}`, t.id]))
+    const shared = after.turns.filter((t) => byTime.has(`${t.role}@${t.at}`))
+    assert.ok(shared.length > 10, 'the two tails share turns')
+    for (const t of shared) assert.equal(t.id, byTime.get(`${t.role}@${t.at}`), 'a turn keeps its id in either tail')
+    const beforeIds = new Set(before.turns.map((t) => t.id))
+    for (const t of after.turns.filter((x) => !byTime.has(`${x.role}@${x.at}`))) {
+      assert.ok(!beforeIds.has(t.id), `a new turn never takes the id of an older one (${t.id})`)
+    }
+    // A whole file starts at byte 0.
+    assert.equal(parseTranscriptFile(file, (e) => parseClaudeEntries(e, 'slide')).tailStart, 0)
+  } finally {
+    box.dispose()
+  }
 })

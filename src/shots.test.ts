@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import { ANSWER_BUDGET_BYTES, fitItem, jsonBytes, pageBackward, pageForward } from './budget.ts'
@@ -403,6 +403,34 @@ test('metadata: a note swapped between its check and its opening is not read', (
     assert.equal(readSidecar(note), 'Checked title\nchecked note')
     const text = readSidecar(note, { beforeOpen: () => renameSync(swap, note) })
     assert.equal(text, null, 'the opened file is not the one first checked')
+  } finally {
+    box.dispose()
+  }
+})
+
+test('registry: a screenshot written again at the same path gets a new id; the old id reads nothing', () => {
+  const box = sandbox()
+  try {
+    const registry = new ShotRegistry()
+    const file = write(join(box.root, 'shots', 'same-name.png'), png(2048))
+    const first = registry.approve(file, 'ws')!.id
+    assert.equal(registry.approve(file, 'ws')!.id, first, 'unchanged: the same id')
+    // The agent saves a new screenshot over the old one: same path, same inode, new content.
+    writeFileSync(file, png(4096))
+    const later = new Date(Date.now() + 60_000)
+    utimesSync(file, later, later)
+    const second = registry.approve(file, 'ws')!.id
+    assert.notEqual(second, first, 'new content, new id: no cache keeps showing the old image')
+    assert.throws(() => readImageChunk(registry, first, 0), /unknown shot|changed/)
+    const chunk = readImageChunk(registry, second, 0)
+    assert.equal(chunk.size, 4096)
+    // Written again with the same size: the time still tells.
+    writeFileSync(file, png(4096))
+    const latest = new Date(Date.now() + 120_000)
+    utimesSync(file, latest, latest)
+    // Chunks never mix two versions of one image.
+    assert.throws(() => readImageChunk(registry, second, 0), /changed/)
+    assert.notEqual(registry.approve(file, 'ws')!.id, second)
   } finally {
     box.dispose()
   }

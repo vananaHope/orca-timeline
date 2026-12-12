@@ -69,3 +69,48 @@ export function isFrameVisible(
 ): boolean {
   return doc.visibilityState === 'visible' && win.innerWidth > 0 && win.innerHeight > 0
 }
+
+export type PairLoadState = { kind: 'idle' } | { kind: 'loading' } | { kind: 'failed'; error: string }
+
+/**
+ * Loads for one pair of shots (the inline comparison's before and after) at a time. A pair is
+ * asked for once: while it loads, and after it failed, drawing again asks for nothing; only
+ * `retry` (the person's button) or another pair asks again. Without it, a failing image would be
+ * asked for again on every redraw, and the failure notice itself redraws.
+ */
+export class PairLoadGate {
+  private key: string | null = null
+  private status: PairLoadState = { kind: 'idle' }
+
+  /** The state of the pair `key`: idle for any pair other than the last one asked for. */
+  stateOf(key: string): PairLoadState {
+    return this.key === key ? this.status : { kind: 'idle' }
+  }
+
+  /** True when the pair should be asked for now; it is then loading. */
+  start(key: string): boolean {
+    if (this.key === key && this.status.kind !== 'idle') return false
+    this.key = key
+    this.status = { kind: 'loading' }
+    return true
+  }
+
+  /** The load of `key` ended well; false when another pair was asked for meanwhile. */
+  succeed(key: string): boolean {
+    if (this.key !== key) return false
+    this.status = { kind: 'idle' }
+    return true
+  }
+
+  /** The load of `key` failed; false when another pair was asked for meanwhile. */
+  fail(key: string, error: string): boolean {
+    if (this.key !== key) return false
+    this.status = { kind: 'failed', error }
+    return true
+  }
+
+  /** The person asked to try the failed pair again. */
+  retry(key: string): void {
+    if (this.key === key && this.status.kind === 'failed') this.status = { kind: 'idle' }
+  }
+}

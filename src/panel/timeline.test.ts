@@ -1,9 +1,16 @@
 import { assert, test } from 'orca/testing'
-import type { Shot, Turn } from '../protocol'
+import type { Shot, TimelineData, Turn } from '../protocol'
 import { ago, dayLabel, duration } from '../ui/format'
 import { clampPercent, keyStep } from '../ui/slider'
-import { canSummarize, isFrameVisible, loadSessionParts, TimelineRefreshGate, type PanelView } from './refresh'
-import { buildTimeline, mergeTurnPages } from './timeline'
+import {
+  canSummarize,
+  isFrameVisible,
+  loadSessionParts,
+  PairLoadGate,
+  TimelineRefreshGate,
+  type PanelView
+} from './refresh'
+import { buildTimeline, joinOlderPage, mergeTurnPages, refreshTimeline } from './timeline'
 
 const BASE = new Date(2026, 11, 12, 9, 0).getTime()
 const min = (m: number) => BASE + m * 60_000
@@ -152,4 +159,62 @@ test('refresh: a failed summary never keeps the timeline from showing, nor the o
   assert.equal(noTimeline.timeline, null)
   assert.deepEqual(noTimeline.card, { goal: 'g' })
   assert.match(String(noTimeline.timelineError), /focused workspace/)
+})
+
+function page(turns: Turn[], window: number, olderCursor: number | null): TimelineData {
+  return {
+    session: { key: 'claude:s' } as TimelineData['session'],
+    turns,
+    shots: [],
+    userPromptCount: 0,
+    olderCursor,
+    totalTurns: turns.length,
+    truncated: window > 0,
+    window
+  }
+}
+
+test('pages: older pages join only within the same transcript window; a slid tail starts over', () => {
+  const shown = page([turn(10, 'user', 10), turn(11, 'assistant', 11)], 500, 8)
+  const older = page([turn(8, 'user', 8), turn(9, 'assistant', 9)], 500, 6)
+  assert.deepEqual(
+    joinOlderPage(shown, older)!.turns.map((t) => t.id),
+    ['t8', 't9', 't10', 't11']
+  )
+  assert.equal(joinOlderPage(shown, page(older.turns, 900, 6)), null, 'a page of another window is not joined')
+
+  const loaded = { ...shown, turns: [...older.turns, ...shown.turns], olderCursor: 6 }
+  const sameWindow = refreshTimeline(
+    loaded,
+    page([turn(11, 'assistant', 11), turn(12, 'user', 12)], 500, 9),
+    'claude:s'
+  )
+  assert.deepEqual(
+    sameWindow.turns.map((t) => t.id),
+    ['t8', 't9', 't10', 't11', 't12']
+  )
+  assert.equal(sameWindow.olderCursor, 6)
+  // The tail slid: the refreshed page stands alone; its cursor counts from the new window.
+  const slid = refreshTimeline(loaded, page([turn(11, 'assistant', 11), turn(12, 'user', 12)], 900, 3), 'claude:s')
+  assert.deepEqual(
+    slid.turns.map((t) => t.id),
+    ['t11', 't12']
+  )
+  assert.equal(slid.olderCursor, 3)
+})
+
+test('inline compare: a pair is asked for once; after a failure only Retry or another pair asks again', () => {
+  const gate = new PairLoadGate()
+  assert.equal(gate.start('a|b'), true)
+  assert.equal(gate.start('a|b'), false, 'no second request while it loads')
+  assert.equal(gate.fail('a|b', 'image changed or not found'), true)
+  assert.deepEqual(gate.stateOf('a|b'), { kind: 'failed', error: 'image changed or not found' })
+  for (let i = 0; i < 5; i += 1) assert.equal(gate.start('a|b'), false, 'redrawing a failed pair asks for nothing')
+  gate.retry('a|b')
+  assert.equal(gate.start('a|b'), true, 'Retry asks again')
+  assert.equal(gate.start('c|d'), true, 'another pair asks at once')
+  assert.equal(gate.fail('a|b', 'late'), false, 'the answer of a pair no longer shown changes nothing')
+  assert.deepEqual(gate.stateOf('a|b'), { kind: 'idle' })
+  assert.equal(gate.succeed('c|d'), true)
+  assert.deepEqual(gate.stateOf('c|d'), { kind: 'idle' })
 })
