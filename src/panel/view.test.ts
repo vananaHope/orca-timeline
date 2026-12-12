@@ -11,6 +11,7 @@ import {
   progressSegments,
   screenshotRule,
   SheetStack,
+  shotStep,
   statsLine
 } from './view'
 
@@ -196,4 +197,25 @@ test('deliverables count: shots, files and commits; shared links are not counted
 
 test('info card: no Markdown copy of the summary is offered', () => {
   assert.equal('cardMarkdown' in view, false)
+})
+
+test('shot sheet: ← and → step through the shown shots and stop at either end', () => {
+  assert.equal(shotStep(0, 3, 1), 1)
+  assert.equal(shotStep(2, 3, -1), 1)
+  assert.equal(shotStep(0, 3, -1), null, 'no shot before the first')
+  assert.equal(shotStep(2, 3, 1), null, 'no shot after the last')
+  assert.equal(shotStep(0, 1, 1), null)
+})
+
+test('shot sheet: stepping to another shot keeps the panel position and opener for when it closes', () => {
+  type ShotSheet = { kind: 'shot'; index: number }
+  const stack = new SheetStack<ShotSheet>()
+  stack.open({ kind: 'shot', index: 0 }, 420, 'tile:a')
+  stack.replace({ kind: 'shot', index: 1 })
+  stack.replace({ kind: 'shot', index: 2 })
+  assert.deepEqual(stack.current, { kind: 'shot', index: 2 })
+  assert.equal(stack.depth, 1, 'stepping opens no new sheet: one Back closes it')
+  const closed = stack.back()
+  assert.deepEqual([closed?.position, closed?.opener], [420, 'tile:a'])
+  assert.equal(stack.current, null)
 })

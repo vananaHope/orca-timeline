@@ -56,6 +56,15 @@ test('markdown: an unclosed fence runs to the end; a heading or list ends a para
     parseBlocks('intro\n## Next\n- a').map((b) => b.kind),
     ['paragraph', 'heading', 'list']
   )
+  assert.deepEqual(
+    parseBlocks('- a\n  1. nested\n1. one\n2. two\n- b').map((b) => b.kind === 'list' && [b.ordered, b.items.length]),
+    [
+      [false, 2],
+      [true, 2],
+      [false, 1]
+    ],
+    'a bulleted and a numbered list side by side stay two lists; a nested one stays inside'
+  )
   assert.deepEqual(parseBlocks(''), [])
   assert.deepEqual(parseBlocks('\n\n  \n'), [])
 })

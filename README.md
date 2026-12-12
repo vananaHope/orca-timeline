@@ -3,7 +3,8 @@
 An Orca plugin that shows what your coding agents did in the focused workspace: a compact turn-by-turn
 timeline of Claude Code, Codex and Antigravity sessions with injected noise removed, an Info Card summarized by
 Claude Haiku with the agent's checklist progress, the questions agents wait on and the agents that seem stuck, the
-files, commits, links and screenshots a session produced, and a before/after screenshot compare.
+files, commits and screenshots a session produced, a large view of one screenshot, and a before/after screenshot
+compare.
 
 ## Features
 
@@ -13,31 +14,38 @@ files, commits, links and screenshots a session produced, and a before/after scr
     live line counts the agents working and waiting in every workspace; a press opens **All active**.
   - **Info Card**: goal, status and next step (Claude Haiku), then one stats line (`turns · files · commits · shots ·
 active time`), a segmented progress bar with `N of M steps done` taken from the agent's own checklist
-    (`TodoWrite`, `TaskCreate` / `TaskUpdate`, `update_plan`, `update_steps`; a press lists the steps), and
-    `Links (N) ▸`, folded by default and opened in place without moving the page. Refresh (Haiku) and **Copy**
-    (the card as Markdown) sit at its bottom right. No PR or issue badges.
+    (`TodoWrite`, `TaskCreate` / `TaskUpdate`, `update_plan`, `update_steps`; a press lists the steps). Refresh
+    (Haiku) sits at its bottom right. No links, PR or issue badges.
   - **Questions** (blue) and **Stuck** (red) pinned under the tabs while the session has them. Questions: a question
     tool the agent waits on (with its options, the recommended one marked), or the last message of an agent that
     waits on you. Stuck: the agent is blocked, has worked with no activity for 15 minutes, or its last 3 tool calls
     failed. A press opens the details with **Copy** for the question and each answer, and **Focus terminal**.
   - **Tabs** `Timeline [N]` · `Deliverables [N]` · `All active [N]`.
   - **Timeline**: filter chips `All` / `Questions` / `Shots` / `Files` / `Commits`; a time column, a vertical axis
-    with dots, wavy markers for long gaps, one line of text per turn with a light meta line (who, tools, files
-    written), commits and screenshot cards in place, and runs of turns folded behind `+N`. A shortened turn opens in
-    place with a click or `More` and folds with `Less`; selecting its text toggles nothing, and redraws keep the
-    reading position and focus. `-` / `+` zoom changes how much detail shows.
-  - **Drilldown sheets** (a turn's full text, a question, the stuck reasons, the checklist, settings) slide over the
-    panel with `← Back` and `×`; closing one puts the panel back where it was.
-  - **Deliverables**: `All` / `Shots` / `Files` / `Commits` / `Links`. Shots keeps the before/after picker, the
-    inline slider and the large compare tab; Files opens a written file in an Orca editor or copies its path;
-    Commits and Links copy or open.
+    with dots, wavy markers for long gaps, commits and screenshot cards in place, and runs of turns folded behind
+    `+N`. Each turn has a header line (who, its state, `More` and the sheet button), its text, and a light meta line
+    under it (tools, files written). The folded text is a plain preview: Markdown marks (`###`, `**`, backticks) are
+    gone and a link shows its label or file name instead of its long path. A shortened turn opens in place with a
+    click or `More` and folds with `Less`; opened, its headings, paragraphs, lists, quotes and code blocks are drawn
+    as such, from text nodes only (nothing in a transcript is read as HTML). Selecting its text toggles nothing,
+    and redraws keep the reading position and focus. `-` / `+` zoom changes how much detail shows.
+  - **Drilldown sheets** (a turn's full text, a shot, a question, the stuck reasons, the checklist, settings) slide
+    over the panel with `← Back` and `×`; closing one puts the panel back where it was.
+  - **Shot sheet**: a press on a screenshot (in the Timeline or the Shots grid) shows it at the sidebar's full width
+    with its title, time and note. `←` / `→` (or the arrow buttons) step to the previous or next shot; **Open in
+    tab** shows it large in the Shot Compare editor, **Add to compare** marks it Before or After, **Save** saves the
+    image (`files.saveAs`).
+  - **Deliverables**: `All` / `Shots` / `Files` / `Commits`. In Shots a press on a shot opens the shot sheet, and the
+    compare button in a shot's corner marks it for the before/after picker, the inline slider and the large compare
+    tab; Files opens a written file in an Orca editor or copies its path; Commits copy their hash.
   - **All active (N)**: running agents of every workspace; click one to jump to its terminal or workspace.
   - **⚙ Settings** inside the panel (`orca.settings.set`) with the screenshot rule below, ready to copy for
     `CLAUDE.md` or `AGENTS.md`.
 - **Status bar**: `? 2 waiting · 3 active` while agents wait on you (warning tone when one is blocked), `3 active`
   while they work, `Timeline` when nothing runs. A press toggles the sidebar.
 - **Shot Compare editor**: a large before/after slider (drag, or `←` / `→`, Shift for bigger steps) with time
-  badges, swap, fit / 1:1, and a side-by-side PNG export.
+  badges, swap, fit / 1:1, and a side-by-side PNG export. Opened for one shot (**Open in tab**) it shows that shot
+  alone with its title, time and note: Fit (`0`) or 100% (`1`), zoom with `+` / `−`, and Export of the image.
 
 ## What the timeline leaves out
 
@@ -135,10 +143,10 @@ The plugin runs as a `trusted-worker` (its own Node process with your user accou
   `editor.open`, never from a cache: the same workspace has the focus, the session is still in a freshly listed
   set of its sessions, its transcript names the file, and the file is still the one listed (same device and inode
   as when the list was made, no link swapped in).
-- Links that carry a secret (`?token=`, `&sig=`, `user:password@`, …) are never listed, shown or copied; the Info
-  Card's Markdown copy masks secrets in its title, summary and checklist. In text, the values of signature and
+- Links that carry a secret (`?token=`, `&sig=`, `user:password@`, …) are left out of the Info Card data the
+  worker sends, and a link in an opened turn never shows such an address as its tooltip. In text, the values of signature and
   token parameters inside URLs (`sig`, `session`, `X-Amz-Signature`, `X-Amz-Credential`, `access_token`, `api_key`,
-  `key`, …) become `[REDACTED]`, in the copied recent turns and in the Haiku excerpt alike. Names are read as a
+  `key`, …) become `[REDACTED]` in the Haiku excerpt. Names are read as a
   server reads them (`%73ig` is `sig`, `token[]` is `token`), and a URL inside a parameter (`?redirect=https://…`,
   also percent-encoded) is checked the same way, for masking and for leaving links out alike. Session keys over 256 characters are
   refused, titles are cut to 300, and every answer is checked whole against its byte budget before it leaves.
@@ -168,7 +176,7 @@ Haiku starts by itself only while the panel is visible with the Timeline tab ope
 panel is hidden, or shows Deliverables or All active, wait until the Timeline shows again; on Deliverables the
 timeline itself (Questions, Stuck) still loads, so it is current as soon as the panel shows. Refresh (or **Session Timeline:
 Refresh summary of the latest session**) runs it at any time. Stopping the plugin stops a running summary. Without `claude`, or
-with the summary off, the card still shows the title, latest turns, stats, progress and links.
+with the summary off, the card still shows the title, latest turns, stats and progress.
 
 ## Commands
 

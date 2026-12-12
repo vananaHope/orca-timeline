@@ -161,6 +161,12 @@ export class SheetStack<T, P = number> {
   }
 }
 
+/** The shot `delta` steps from `index` in a list of `length`, or null past either end. */
+export function shotStep(index: number, length: number, delta: number): number | null {
+  const next = index + delta
+  return next >= 0 && next < length ? next : null
+}
+
 /**
  * A settings field's draft once its save has answered: cleared (the field shows the saved value)
  * when it still holds what was sent; kept when the person typed on while the save ran.

@@ -83,6 +83,8 @@ export function parseBlocks(text: string): Block[] {
       const items: ListItem[] = []
       while (i < lines.length && lines[i]!.trim()) {
         const item = ITEM.exec(lines[i]!)
+        // A numbered list right after a bulleted one (or the other way round) at the same depth starts its own.
+        if (item && item[1]!.length <= base && /\d/.test(item[2]!) !== ordered) break
         if (item) {
           const depth = Math.min(3, Math.max(0, Math.floor((item[1]!.length - base) / 2)))
           const marker = /\d/.test(item[2]!) ? item[2]!.replace(')', '.') : '•'

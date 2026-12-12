@@ -13,7 +13,7 @@ What one speaker said or did before the other spoke again: the person's prompt, 
 _Avoid_: message, step, event
 
 **Info Card**
-The summary at the top of a Session's Timeline: goal, status and next step, Session Stats, the Progress bar, and shared links folded behind `Links (N)`. Its goal, status and next step come from Claude Haiku; everything else from rules. It shows no pull request or issue badges.
+The summary at the top of a Session's Timeline: goal, status and next step, Session Stats and the Progress bar. Its goal, status and next step come from Claude Haiku; everything else from rules. It shows no links and no pull request or issue badges.
 _Avoid_: summary panel, recap
 
 **Session Stats**
@@ -29,7 +29,7 @@ What in a Session needs the person now. A **Question** is a question tool the ag
 _Avoid_: alert, notification, blocker
 
 **Deliverables**
-What a Session produced: its Shots, the workspace files its tools wrote or edited, the commits made while it ran, and the links it shared.
+What a Session produced: its Shots, the workspace files its tools wrote or edited, and the commits made while it ran.
 _Avoid_: artifacts, outputs, changes
 
 **Noise**
@@ -41,5 +41,5 @@ A screenshot with a title, a note and a time, from the screenshots folder or det
 _Avoid_: image, capture, asset (a repository's own images are never Shots)
 
 **Compare Session**
-Two Shots, Before and After, opened side by side in a large editor tab through a temporary compare file that is removed afterwards. The file holds only a random token and a format version; the worker knows which two Shots it stands for, and the editor can read only those two.
+Two Shots, Before and After, opened side by side in a large editor tab through a temporary compare file that is removed afterwards; or one Shot opened alone in that tab to see it large (its single mode). The file holds only a random token and a format version; the worker knows which Shots it stands for, and the editor can read only those.
 _Avoid_: diff, comparison file

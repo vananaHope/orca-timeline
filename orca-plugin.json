@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "session-timeline",
   "name": "Session Timeline",
-  "version": "0.2.0",
-  "description": "A sidebar timeline of your Claude Code, Codex and Antigravity sessions in the focused workspace, noise removed: a Claude Haiku info card with checklist progress, the questions agents wait on and agents that seem stuck, the files, commits, links and screenshots a session produced, and a before/after screenshot compare.",
+  "version": "0.2.1",
+  "description": "A sidebar timeline of your Claude Code, Codex and Antigravity sessions in the focused workspace, noise removed: a Claude Haiku info card with checklist progress, the questions agents wait on and agents that seem stuck, the files, commits and screenshots a session produced, a large view of one screenshot, and a before/after screenshot compare.",
   "author": {
     "name": "vananaHope",
     "url": "https://github.com/vananaHope"

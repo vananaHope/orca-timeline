@@ -15,7 +15,7 @@ import type {
 } from '../protocol'
 import { copyText, h, icon } from '../ui/dom'
 import { ago, clock, duration, stamp } from '../ui/format'
-import { fillThumb, loadImage } from '../ui/images'
+import { cachedThumb, dataUrlBytes, fillThumb, loadImage } from '../ui/images'
 import { createSlider, type Slider } from '../ui/slider'
 import {
   ATTENTION_TICK_MS,
@@ -55,6 +55,7 @@ import {
   screenshotRule,
   settledDraft,
   SheetStack,
+  shotStep,
   statsLine,
   type DeliverableFilter
 } from './view'
@@ -65,6 +66,8 @@ type Sheet =
   | { kind: 'attention'; which: AttentionItem['kind'] }
   | { kind: 'progress' }
   | { kind: 'settings' }
+  /** One shot large, with the shots it steps through (← / →) in the order they were shown. */
+  | { kind: 'shot'; shots: Shot[]; index: number }
 
 type State = {
   tab: Tab
@@ -432,6 +435,40 @@ function toggleShot(shot: Shot) {
     ;[state.before, state.after] = [state.after, state.before]
   }
   render()
+}
+
+/** Opens `shots[index]` large in a sheet over the panel; the panel keeps its place underneath. */
+function openShot(shots: Shot[], index: number, opener: string) {
+  openSheet({ kind: 'shot', shots, index }, opener)
+}
+
+/** Shows the previous (-1) or next (1) shot in the open shot sheet. */
+function stepShot(delta: -1 | 1) {
+  const sheet = sheets.current
+  if (sheet?.kind !== 'shot') return
+  const index = shotStep(sheet.index, sheet.shots.length, delta)
+  if (index === null) return
+  sheets.replace({ ...sheet, index })
+  render()
+}
+
+/** Opens one shot large in an editor tab. */
+async function openShotTab(shot: Shot) {
+  try {
+    await orca.plugin.request('compare.open', { before: shot.id })
+  } catch (error) {
+    toast(`Could not open the shot: ${message(error)}`)
+  }
+}
+
+async function saveShot(shot: Shot) {
+  try {
+    const { mime, bytes } = dataUrlBytes(await loadImage(shot.id))
+    const saved = await orca.files?.saveAs({ suggestedName: shot.fileName, mimeType: mime, data: bytes.buffer })
+    if (saved?.status === 'saved') toast(`Saved ${shot.fileName}`)
+  } catch (error) {
+    toast(`Could not save the shot: ${message(error)}`)
+  }
 }
 
 async function openLarge() {
@@ -804,16 +841,18 @@ function wave() {
   return svg
 }
 
-function shotCard(shot: Shot, thumbWidth: number) {
+function shotCard(shot: Shot, thumbWidth: number, shots: Shot[]) {
   const img = h('img', { class: 'thumb', alt: shot.title, width: thumbWidth, height: Math.round(thumbWidth * 0.625) })
   fillThumb(img, shot.id, thumbWidth)
   const tag = state.before?.id === shot.id ? 'Before' : state.after?.id === shot.id ? 'After' : null
+  const key = `shot:${shot.id}`
   return h(
     'button',
     {
       class: `shot-card ${tag ? 'sel' : ''}`,
-      title: `${shot.path}\nClick to pick it for comparison`,
-      on: { click: () => toggleShot(shot) }
+      title: `${shot.path}\nClick to see it large`,
+      [FOCUS_ATTR]: key,
+      on: { click: () => openShot(shots, Math.max(0, shots.indexOf(shot)), key) }
     },
     img,
     h(
@@ -949,13 +988,18 @@ function timelineItem(item: TimelineItem) {
         { class: 'row shot', [ANCHOR_ATTR]: `shot:${item.shot.id}` },
         h('time', { class: 't' }, clock(item.shot.at)),
         h('span', { class: 'dot' }),
-        h('div', { class: 'c' }, shotCard(item.shot, level.thumb))
+        h('div', { class: 'c' }, shotCard(item.shot, level.thumb, timelineShots()))
       )
     case 'commit':
       return commitRow(item.commit)
     case 'turn':
       return turnRow(item.turn)
   }
+}
+
+/** The timeline's shots, oldest first as it draws them: what ← / → step through. */
+function timelineShots(): Shot[] {
+  return [...(state.timeline?.shots ?? [])].sort((a, b) => a.at - b.at)
 }
 
 function commitRow(commit: CommitRef) {
@@ -1300,24 +1344,44 @@ function shotsSection() {
     'div',
     null,
     pick,
-    h('p', { class: 'hint' }, 'Pick two shots: the older one becomes Before.'),
+    h(
+      'p',
+      { class: 'hint' },
+      'Click a shot to see it large. Mark two with the compare button to compare them: the older one becomes Before.'
+    ),
     h(
       'div',
       { class: 'grid', style: `--tile: ${Math.max(100, level.thumb)}px` },
-      state.shots.map((shot) => {
+      state.shots.map((shot, index) => {
         const img = h('img', { alt: shot.title, loading: 'lazy' })
         fillThumb(img, shot.id, Math.max(100, level.thumb))
         const tag = before?.id === shot.id ? 'Before' : after?.id === shot.id ? 'After' : null
+        const key = `tile:${shot.id}`
         return h(
-          'button',
-          {
-            class: `tile ${tag ? 'sel' : ''}`,
-            title: `${shot.path}${shot.note ? `\n\n${shot.note}` : ''}`,
-            on: { click: () => toggleShot(shot) }
-          },
-          img,
-          tag ? h('span', { class: 'corner sel-tag' }, tag) : null,
-          h('div', { class: 'cap' }, h('div', null, shot.title), h('time', null, stamp(shot.at, Date.now())))
+          'div',
+          { class: `tile ${tag ? 'sel' : ''}` },
+          h(
+            'button',
+            {
+              class: 'tile-main',
+              title: `${shot.path}${shot.note ? `\n\n${shot.note}` : ''}\n\nClick to see it large`,
+              [FOCUS_ATTR]: key,
+              on: { click: () => openShot(state.shots, index, key) }
+            },
+            img,
+            h('div', { class: 'cap' }, h('div', null, shot.title), h('time', null, stamp(shot.at, Date.now())))
+          ),
+          h(
+            'button',
+            {
+              class: `pick ${tag ? 'on' : ''}`,
+              'aria-pressed': String(Boolean(tag)),
+              title: tag ? `Remove from the comparison (${tag})` : 'Add to the comparison',
+              [FOCUS_ATTR]: `pick:${shot.id}`,
+              on: { click: () => toggleShot(shot) }
+            },
+            tag ?? icon('compare', 12)
+          )
         )
       })
     ),
@@ -1645,6 +1709,102 @@ function turnSheet(t: Turn) {
   )
 }
 
+/** The full image the shot sheet shows, once loaded: one at a time, by shot id. */
+let sheetImage: { id: string; src: string | null; error: string | null } | null = null
+
+function shotSheet(sheet: Extract<Sheet, { kind: 'shot' }>) {
+  const shot = sheet.shots[sheet.index]
+  if (!shot) return h('div', { class: 'empty' }, 'This shot is no longer listed.')
+  if (sheetImage?.id !== shot.id) {
+    const loading = { id: shot.id, src: null as string | null, error: null as string | null }
+    sheetImage = loading
+    loadImage(shot.id)
+      .then((src) => {
+        loading.src = src
+      })
+      .catch((error) => {
+        loading.error = message(error)
+      })
+      .finally(() => {
+        if (sheetImage === loading) render()
+      })
+  }
+  const image = sheetImage
+  const preview = image.src ?? cachedThumb(shot.id, ZOOM_LEVELS[state.zoom]!.thumb) ?? cachedThumb(shot.id, 160)
+  const tag = state.before?.id === shot.id ? 'Before' : state.after?.id === shot.id ? 'After' : null
+  const n = sheet.shots.length
+  return h(
+    'div',
+    { class: 'shot-sheet' },
+    h(
+      'div',
+      { class: 'shot-view' },
+      image.error
+        ? h('div', { class: 'empty' }, `Could not load the image: ${image.error}`)
+        : preview
+          ? h('img', { class: image.src ? '' : 'loading', src: preview, alt: shot.title })
+          : h('div', { class: 'empty' }, 'Loading the image…')
+    ),
+    h(
+      'div',
+      { class: 'shot-nav' },
+      h(
+        'button',
+        {
+          class: 'btn small',
+          title: 'Previous shot (←)',
+          disabled: sheet.index === 0,
+          [FOCUS_ATTR]: 'shot:prev',
+          on: { click: () => stepShot(-1) }
+        },
+        '←'
+      ),
+      h('span', { class: 'shot-pos' }, `${sheet.index + 1} / ${n}`),
+      h(
+        'button',
+        {
+          class: 'btn small',
+          title: 'Next shot (→)',
+          disabled: sheet.index >= n - 1,
+          [FOCUS_ATTR]: 'shot:next',
+          on: { click: () => stepShot(1) }
+        },
+        '→'
+      )
+    ),
+    h('div', { class: 'shot-info' }, h('b', null, shot.title, tag ? h('span', { class: 'sel-tag' }, tag) : null)),
+    h('div', { class: 'meta' }, stamp(shot.at, Date.now()), h('span', { class: 'sep' }, '·'), shot.fileName),
+    shot.note ? h('p', { class: 'shot-full-note' }, shot.note) : null,
+    h(
+      'div',
+      { class: 'actions' },
+      h(
+        'button',
+        { class: 'btn primary', [FOCUS_ATTR]: 'shot:tab', on: { click: () => void openShotTab(shot) } },
+        icon('expand', 13),
+        'Open in tab'
+      ),
+      h(
+        'button',
+        {
+          class: `btn ${tag ? 'on' : ''}`,
+          'aria-pressed': String(Boolean(tag)),
+          [FOCUS_ATTR]: 'shot:pick',
+          on: { click: () => toggleShot(shot) }
+        },
+        icon('compare', 13),
+        tag ? `In compare (${tag})` : 'Add to compare'
+      ),
+      h(
+        'button',
+        { class: 'btn', [FOCUS_ATTR]: 'shot:save', on: { click: () => void saveShot(shot) } },
+        icon('download', 13),
+        'Save'
+      )
+    )
+  )
+}
+
 function progressSheet() {
   const progress = state.timeline?.progress ?? state.card?.progress ?? null
   if (!progress) return h('div', { class: 'empty' }, 'This session keeps no checklist.')
@@ -1803,6 +1963,7 @@ function sheetTitle(sheet: Sheet): string {
   if (sheet.kind === 'turn') return sheet.turn.role === 'user' ? 'Your prompt' : `${agentName(sheet.turn.agent)} turn`
   if (sheet.kind === 'attention') return sheet.which === 'question' ? 'Questions' : 'Stuck'
   if (sheet.kind === 'progress') return 'Checklist'
+  if (sheet.kind === 'shot') return `Shot ${sheet.index + 1} of ${sheet.shots.length}`
   return 'Settings'
 }
 
@@ -1861,7 +2022,9 @@ function drawSheet() {
         ? attentionSheet(sheet.which)
         : sheet.kind === 'progress'
           ? progressSheet()
-          : settingsSheet()
+          : sheet.kind === 'shot'
+            ? shotSheet(sheet)
+            : settingsSheet()
   const nodes = Array.isArray(content) ? content : [content]
   if (nodes.length !== sheetBody.childNodes.length || nodes.some((n, i) => sheetBody.childNodes[i] !== n)) {
     const typing = typingIn(sheetBody)
@@ -1963,6 +2126,13 @@ export function start(): void {
     if (state.settings) void loadSettings()
   })
   document.addEventListener('keydown', (event) => {
+    if ((event.key === 'ArrowLeft' || event.key === 'ArrowRight') && sheets.current?.kind === 'shot') {
+      const target = event.target as HTMLElement | null
+      if (target?.closest('input, textarea, select, [contenteditable="true"]')) return
+      stepShot(event.key === 'ArrowLeft' ? -1 : 1)
+      event.preventDefault()
+      return
+    }
     if (event.key !== 'Escape') return
     if (sheets.current) {
       closeSheet(false)

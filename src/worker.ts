@@ -26,6 +26,7 @@ import { defaultEnv, expandHome, normalizePath, pathApi, type LocalEnv } from '.
 import type {
   AttentionItem,
   CommitRef,
+  CompareResolved,
   CompareSide,
   Deliverables,
   FileDeliverable,
@@ -100,7 +101,7 @@ function focusKey(focused: FocusedWorkspace): string {
   return JSON.stringify([focused.ref.id, focused.contextId, focused.ref.path])
 }
 
-type CompareRecord = { before: CompareSide; after: CompareSide; workspaces: string[] }
+type CompareRecord = CompareResolved & { workspaces: string[] }
 
 /**
  * How a `shot.readImageChunk` request is checked: a custom editor (the compare tab) always by
@@ -158,7 +159,7 @@ export function createWorker(deps: WorkerDeps) {
       if (!record) return
       compares.delete(token)
       registry.unpin(record.before.shotId)
-      registry.unpin(record.after.shotId)
+      if (record.after) registry.unpin(record.after.shotId)
     }
 
     /** The focused workspace, remembered for a moment: image chunks ask for it many times a second. */
@@ -521,7 +522,7 @@ export function createWorker(deps: WorkerDeps) {
         // The compare editor reads only the two shots of the comparison its file names, in that comparison's workspace.
         const record = typeof compareToken === 'string' ? compares.get(compareToken) : undefined
         if (!record) throw hostError('not_found', 'This comparison has expired: open it again from the Timeline panel')
-        if (shotId !== record.before.shotId && shotId !== record.after.shotId) throw denied()
+        if (shotId !== record.before.shotId && shotId !== record.after?.shotId) throw denied()
         if (!registry.allowedIn(shotId, record.workspaces)) throw denied()
       } else {
         const focused = await focusedNow()
@@ -530,17 +531,23 @@ export function createWorker(deps: WorkerDeps) {
       return readImageChunk(registry, shotId, offset, undefined, deps.env.platform)
     })
 
-    orca.panels.handle('compare.open', async ({ before, after }) => {
+    orca.panels.handle('compare.open', async ({ before, after = null }) => {
       const focused = await tracker.focusedWorkspace()
       if (!focused?.ref.path || !focused.ref.id)
         throw hostError('unavailable', 'No focused workspace folder to open the comparison in')
       const workspaces = workspaceKeys(focused, deps.env.platform)
-      // Both shots must be ones listed for the focused workspace.
-      const shots = [before, after].map((id) =>
+      // Every shot named must be one listed for the focused workspace; no `after` shows `before` alone.
+      const listed = (id: unknown) =>
         typeof id === 'string' && registry.allowedIn(id, workspaces) ? (listedShots.get(id) ?? null) : null
-      )
-      const [a, b] = shots
-      if (!a || !b) throw hostError('invalid_params', 'Pick two listed shots of this workspace to compare')
+      const single = after === null || after === undefined
+      const a = listed(before)
+      const b = single ? null : listed(after)
+      if (!a || (!single && !b)) {
+        throw hostError(
+          'invalid_params',
+          single ? 'Pick a listed shot of this workspace to open' : 'Pick two listed shots of this workspace to compare'
+        )
+      }
       const workspacePath = focused.ref.path
       const token = newCompareToken()
       const owned = await withOwnedFiles(async () => {
@@ -560,9 +567,14 @@ export function createWorker(deps: WorkerDeps) {
         at: shot.at,
         fileName: shot.fileName
       })
-      compares.set(token, { before: side(a), after: side(b), workspaces })
+      compares.set(
+        token,
+        b
+          ? { mode: 'compare', before: side(a), after: side(b), workspaces }
+          : { mode: 'single', before: side(a), after: null, workspaces }
+      )
       registry.pin(a.id)
-      registry.pin(b.id)
+      if (b) registry.pin(b.id)
       while (compares.size > MAX_COMPARES) forgetCompare(compares.keys().next().value!)
       const path = owned.path
       // editor.open takes a path relative to the workspace, with forward slashes.
@@ -578,10 +590,13 @@ export function createWorker(deps: WorkerDeps) {
 
     orca.panels.handle('compare.resolve', ({ token }) => {
       const found = typeof token === 'string' && /^[A-Za-z0-9_-]{16,64}$/.test(token) ? compares.get(token) : undefined
-      if (!found || !registry.has(found.before.shotId) || !registry.has(found.after.shotId)) {
+      if (!found || !registry.has(found.before.shotId) || (found.after && !registry.has(found.after.shotId))) {
         throw hostError('not_found', 'This comparison has expired: open it again from the Timeline panel')
       }
-      return { before: found.before, after: found.after }
+      const resolved: CompareResolved = found.after
+        ? { mode: 'compare', before: found.before, after: found.after }
+        : { mode: 'single', before: found.before, after: null }
+      return resolved
     })
 
     // ---- status bar: who waits on the person, in every workspace, even while the panel is closed ----
