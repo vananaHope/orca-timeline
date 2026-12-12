@@ -190,11 +190,16 @@ export class SessionTracker {
    * A request may name a session the panel listed for a workspace that has lost the focus since;
    * that one is refused.
    */
-  async belongsToFocused(key: string, focusedNow?: FocusedWorkspace | null): Promise<boolean> {
+  async belongsToFocused(
+    key: string,
+    focusedNow?: FocusedWorkspace | null,
+    options: { fresh?: boolean } = {}
+  ): Promise<boolean> {
     const focused = focusedNow === undefined ? await this.focusedWorkspace() : focusedNow
     if (!focused) return false
     const workspace = SessionTracker.workspaceKey(focused)
-    if (this.listed?.workspace === workspace && this.listed.keys.has(key)) return true
+    // `fresh`: the sessions are listed again, so a session gone since the last listing no longer counts.
+    if (!options.fresh && this.listed?.workspace === workspace && this.listed.keys.has(key)) return true
     const { sessions } = await this.listSessions(focused)
     return sessions.some((s) => s.key === key)
   }

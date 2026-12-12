@@ -829,12 +829,21 @@ test('worker: file.open checks again right before opening: a swapped file, a lin
     await worker.request('session.deliverables', { key: 'claude:s1' })
     const open = () => worker.request('file.open', { key: 'claude:s1', path: 'docs/progress.md' })
 
-    // Turned into a folder after it was listed (the list is cached): refused at once.
+    const list = () => worker.request('session.deliverables', { key: 'claude:s1' })
+    assert.deepEqual(await open(), { opened: true })
+
+    // Turned into a folder after it was listed: refused at once.
     rmSync(file)
     mkdirSync(file)
     await assert.rejects(open(), /not one this session wrote/)
+    // Put back as a new file at the same path: not the file that was listed, so refused without
+    // any editor.open, until the Deliverables list shows it again.
     rmSync(file, { recursive: true })
     write(file, '# progress')
+    const before = host.callsOf('editor.open').length
+    await assert.rejects(open(), /not one this session wrote/)
+    assert.equal(host.callsOf('editor.open').length, before, 'a replaced file is never handed to editor.open')
+    await list()
     assert.deepEqual(await open(), { opened: true })
 
     // The first editor.open fails and the file is swapped meanwhile: the retry is refused.
@@ -858,15 +867,48 @@ test('worker: file.open checks again right before opening: a swapped file, a lin
       })
       throw new Error('no such workspace')
     })
+    await list()
     await assert.rejects(open(), /not in the focused workspace/)
     host.respond('workspace.readContext', { workspaceId: 'ctx-1', branch: 'main', displayName: 'app', terminals: [] })
     host.respond('editor.open', { opened: true })
 
+    await list()
     // A folder on the way swapped for a link (a junction on Windows) to the same files elsewhere.
     const elsewhere = join(box.root, 'elsewhere')
     write(join(elsewhere, 'progress.md'), '# elsewhere')
     rmSync(join(ws, 'docs'), { recursive: true })
     if (link(elsewhere, join(ws, 'docs'), 'dir')) await assert.rejects(open(), /not one this session wrote/)
+  } finally {
+    await worker.deactivate()
+    box.dispose()
+  }
+})
+
+test('worker: file.open lists the sessions again: a session gone since the panel listed it opens nothing', async () => {
+  const git: GitRunner = async (args, cwd) => (args.includes('rev-parse') ? `${cwd}\n${join(cwd, '.git')}\n` : '')
+  const {
+    box,
+    ws,
+    host,
+    worker: w
+  } = setup({ git, entries: (dir) => claudeNoisyEntries(dir.replace(/\\/g, '/'), 's1') })
+  write(join(ws, 'docs', 'progress.md'), '# progress')
+  const worker = await mountWorker({ default: w.activate, deactivate: w.deactivate }, { host })
+  try {
+    await worker.request('sessions.list')
+    await worker.request('session.deliverables', { key: 'claude:s1' })
+    // The session goes away: Orca no longer lists it and its transcript is moved off. The worker's
+    // last listing still has it, but file.open lists again and refuses before any editor.open.
+    host.respond('agent.listSessions', { sessions: [], truncated: false })
+    host.respond('agents.list', { agents: [] })
+    const projects = join(box.env.home, '.claude', 'projects')
+    renameSync(projects, join(box.root, 'moved-projects'))
+    const before = host.callsOf('editor.open').length
+    await assert.rejects(
+      worker.request('file.open', { key: 'claude:s1', path: 'docs/progress.md' }),
+      /not in the focused workspace/
+    )
+    assert.equal(host.callsOf('editor.open').length, before, 'no editor.open for a session that is gone')
   } finally {
     await worker.deactivate()
     box.dispose()

@@ -59,7 +59,11 @@ export function parseClaudeEntries(entries: readonly Record<string, unknown>[], 
           // `toolUseResult` describes the entry's one result; with several it names none of them for sure.
           const output =
             results === 1 && entry.toolUseResult !== undefined ? [entry.toolUseResult, record.content] : record.content
-          builder.toolResult(at, record.is_error !== true, { callId: asString(record.tool_use_id), output })
+          // A result that names no call settles the oldest call that named none either, so a failed
+          // Write without an id never counts as written.
+          const callId = asString(record.tool_use_id)
+          const failed = record.is_error === true || /^\s*<tool_use_error>/.test(contentText(record.content))
+          builder.toolResult(at, !failed, { callId, output, inOrder: !callId })
           builder.toolText(jsonText(record.content), at)
         } else if (record.type === 'text') texts.push(asString(record.text) ?? '')
       }

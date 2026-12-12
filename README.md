@@ -128,12 +128,16 @@ The plugin runs as a `trusted-worker` (its own Node process with your user accou
 - Files come from the agent's own write and edit tool calls (`Write`, `Edit`, `MultiEdit`, `apply_patch`, Codex
   file changes, Antigravity's `write_to_file` / `replace_file_content`, …). Only plain files inside the workspace
   are listed (no path outside it, no symbolic link or junction on the way, nothing under `.git/`,
-  `node_modules/` or `.session-timeline/`), and only when the call's own result says it succeeded. `file.open`
-  checks everything again right before each `editor.open`, never from a cache: the same workspace has the focus,
-  the session belongs to it, its transcript names the file, and the file is still the same plain file (same
-  device and inode, no link swapped in).
+  `node_modules/` or `.session-timeline/`), and only when the call's own result says it succeeded (a Codex patch
+  that failed verification or that the user turned down, or a call that never got a result, counts as nothing).
+  `file.open` opens only a file the Deliverables list showed, and checks everything again right before each
+  `editor.open`, never from a cache: the same workspace has the focus, the session is still in a freshly listed
+  set of its sessions, its transcript names the file, and the file is still the one listed (same device and inode
+  as when the list was made, no link swapped in).
 - Links that carry a secret (`?token=`, `&sig=`, `user:password@`, …) are never listed, shown or copied; the Info
-  Card's Markdown copy masks secrets in its title, summary and checklist. Session keys over 256 characters are
+  Card's Markdown copy masks secrets in its title, summary and checklist. In text, the values of signature and
+  token parameters inside URLs (`sig`, `X-Amz-Signature`, `X-Amz-Credential`, `access_token`, `api_key`, `key`, …)
+  become `[REDACTED]`, in the copied recent turns and in the Haiku excerpt alike. Session keys over 256 characters are
   refused, titles are cut to 300, and every answer is checked whole against its byte budget before it leaves.
 - Panels and the compare editor cannot read files or name one: the worker gives each image it listed a random id
   and serves only those, in chunks of 288 KiB, after checking that the file is still the same plain file (no
@@ -158,7 +162,8 @@ The plugin runs as a `trusted-worker` (its own Node process with your user accou
 
 Haiku starts by itself only while the panel is visible with the Timeline tab open: the first time, then every
 `summaryEveryPrompts` new prompts, or right away after `summaryLanguage` changes. Changes that arrive while the
-panel is hidden, or shows Deliverables or All active, wait until the Timeline shows again. Refresh (or **Session Timeline:
+panel is hidden, or shows Deliverables or All active, wait until the Timeline shows again; on Deliverables the
+timeline itself (Questions, Stuck) still loads, so it is current as soon as the panel shows. Refresh (or **Session Timeline:
 Refresh summary of the latest session**) runs it at any time. Stopping the plugin stops a running summary. Without `claude`, or
 with the summary off, the card still shows the title, latest turns, stats, progress and links.
 

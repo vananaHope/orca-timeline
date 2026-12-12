@@ -116,6 +116,99 @@ test('codex: tool output success from exit codes, JSON metadata and status', () 
   assert.equal(codexOutputOk('plain output'), true)
 })
 
+test('codex: a patch that failed verification or that the user turned down is not a success', () => {
+  for (const failed of [
+    'apply_patch verification failed: Failed to find expected lines in src/a.ts',
+    'patch rejected by user',
+    'The patch was rejected',
+    'Declined by the user',
+    JSON.stringify({ output: 'apply_patch verification failed: no such file', metadata: { exit_code: 0 } }),
+    { output: 'patch rejected by user' },
+    { status: 'error' }
+  ]) {
+    assert.equal(codexOutputOk(failed), false, JSON.stringify(failed))
+  }
+  assert.equal(codexOutputOk('Exit code: 0\nSuccess. Updated the following files:\nA src/a.ts'), true)
+  assert.equal(
+    codexOutputOk(JSON.stringify({ output: 'Success. Updated the following files', metadata: { exit_code: 0 } })),
+    true
+  )
+})
+
+test('codex: a file whose apply_patch output reports a failed verification or a refusal is left out', () => {
+  const at = (m: number) => new Date(T0 + m * 60_000).toISOString()
+  const item = (m: number, payload: Record<string, unknown>) => ({ timestamp: at(m), type: 'response_item', payload })
+  const patch = (id: string | null, file: string) =>
+    item(1, {
+      type: 'custom_tool_call',
+      name: 'apply_patch',
+      ...(id ? { call_id: id } : {}),
+      input: `*** Begin Patch\n*** Add File: ${file}\n+x\n*** End Patch`
+    })
+  const output = (id: string | null, text: string) =>
+    item(2, { type: 'custom_tool_call_output', ...(id ? { call_id: id } : {}), output: text })
+  const parsed = parseCodexEntries(
+    [
+      { timestamp: at(0), type: 'session_meta', payload: { id: 'x2', cwd: '/w/app' } },
+      patch('v1', 'verify.ts'),
+      patch('r1', 'refused.ts'),
+      patch('j1', 'json.ts'),
+      patch('ok', 'good.ts'),
+      patch(null, 'unnamed.ts'),
+      patch(null, 'unanswered.ts'),
+      output('v1', 'apply_patch verification failed: Failed to find expected lines in verify.ts'),
+      output('r1', 'patch rejected by user'),
+      output('j1', JSON.stringify({ output: 'apply_patch verification failed', metadata: { exit_code: 0 } })),
+      output('ok', 'Exit code: 0\nSuccess. Updated the following files:\nA good.ts'),
+      output(null, 'apply_patch verification failed: no call id either')
+    ] as Record<string, unknown>[],
+    'x2'
+  )
+  assert.deepEqual(
+    parsed.files.map((f) => f.path),
+    ['good.ts'],
+    'only the patch that applied counts; one with no id and no result counts neither'
+  )
+})
+
+test('claude: a Write whose call and result carry no id counts only when its result succeeded', () => {
+  const base = { cwd: '/w/app', sessionId: 'c9', isSidechain: false, userType: 'external' }
+  const at = (m: number) => new Date(T0 + m * 60_000).toISOString()
+  const write = (m: number, file: string) => ({
+    ...base,
+    type: 'assistant',
+    timestamp: at(m),
+    message: {
+      role: 'assistant',
+      content: [{ type: 'tool_use', name: 'Write', input: { file_path: `/w/app/${file}` } }]
+    }
+  })
+  const result = (m: number, extra: Record<string, unknown>) => ({
+    ...base,
+    type: 'user',
+    timestamp: at(m),
+    message: { role: 'user', content: [{ type: 'tool_result', content: 'done', ...extra }] }
+  })
+  const parsed = parseClaudeEntries(
+    [
+      { ...base, type: 'user', timestamp: at(0), message: { role: 'user', content: 'Write the files' } },
+      write(1, 'failed.md'),
+      result(2, { is_error: true, content: 'EACCES: permission denied' }),
+      write(3, 'tool-error.md'),
+      result(4, { content: '<tool_use_error>File has not been read yet</tool_use_error>' }),
+      write(5, 'written.md'),
+      result(6, {}),
+      write(7, 'no-result.md')
+    ] as Record<string, unknown>[],
+    'c9'
+  )
+  assert.deepEqual(
+    parsed.files.map((f) => f.path),
+    ['/w/app/written.md'],
+    'a failed Write, or one with no result yet, is never on the file list'
+  )
+})
+
 test('antigravity: USER_REQUEST and metadata unwrapped, notices and silent replies gone, steps and question kept', () => {
   const parsed = parseAntigravityEntries(agyNoisyEntries() as Record<string, unknown>[], 'g1', {
     workspaces: ['file:///C:/work/app']

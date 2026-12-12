@@ -5,6 +5,7 @@ import { clampPercent, keyStep } from '../ui/slider'
 import {
   ATTENTION_TICK_MS,
   canSummarize,
+  clearShots,
   isFrameVisible,
   loadSessionParts,
   PairLoadGate,
@@ -153,7 +154,8 @@ test('refresh: changes heard while the Timeline is out of sight load once, when 
   assert.equal(gate.request({ ...shown, tab: 'deliverables' }), false, 'Deliverables: kept')
   assert.equal(gate.request({ ...shown, view: 'active' }), false, 'All active: kept')
   assert.equal(gate.hasPending, true)
-  assert.equal(gate.resume({ ...shown, tab: 'deliverables' }), false, 'still not on Timeline')
+  assert.equal(gate.resume({ ...shown, tab: 'deliverables' }), true, 'Deliverables shows: its timeline loads once')
+  assert.equal(gate.resume({ ...shown, tab: 'deliverables' }), false, 'and only once; the summary still waits')
   assert.equal(gate.resume(shown), true, 'back on Timeline: one load')
   assert.equal(gate.resume(shown), false, 'nothing kept any more')
   assert.equal(gate.hasPending, false)
@@ -300,4 +302,39 @@ test('refresh: a running session is looked at again every minute so Stuck shows 
   assert.equal(tickRefreshes({ running: true }), true)
   assert.equal(tickRefreshes({ running: false }), false)
   assert.equal(tickRefreshes(null), false)
+  // No timeline loaded yet (another session was picked while hidden): the listed session decides.
+  assert.equal(tickRefreshes(null, { running: true }), true)
+  assert.equal(tickRefreshes(undefined, { running: false }), false)
+  assert.equal(tickRefreshes({ running: false }, { running: true }), false, 'the loaded timeline is newer')
+})
+
+test('refresh: hidden on Deliverables, a session switch loads its timeline and Questions when the panel shows', () => {
+  const gate = new TimelineRefreshGate()
+  const deliverables: PanelView = { visible: true, view: 'session', tab: 'deliverables' }
+  const hidden = { ...deliverables, visible: false }
+  // Another session took the place while the panel was hidden: nothing loads yet.
+  assert.equal(gate.request(hidden), false)
+  assert.equal(refreshesQuietly(hidden), false)
+  // Shown again, still on Deliverables: the new session's timeline loads (no summary yet).
+  assert.equal(gate.resume(deliverables), true)
+  assert.equal(canSummarize(deliverables), false, 'the load is quiet: Haiku does not start')
+  assert.equal(gate.resume(deliverables), false, 'a resize or focus later loads nothing more')
+  // A tick on Deliverables loads quietly at once and keeps the summary for the Timeline.
+  assert.equal(gate.request(deliverables) || refreshesQuietly(deliverables), true)
+  assert.equal(gate.resume(deliverables), false)
+  assert.equal(gate.resume({ ...deliverables, tab: 'timeline' }), true, 'the Timeline then loads with its summary')
+})
+
+test('shots: another workspace shows no shot, folder, page or pair of the previous one until its own load', () => {
+  const shot = { id: 'old' }
+  const state = {
+    shots: [shot, { id: 'old-2' }],
+    shotsFolder: '<screenshotsDir>/previous',
+    shotsNext: 2,
+    shotsTotal: 9,
+    before: shot,
+    after: { id: 'old-2' }
+  }
+  clearShots(state)
+  assert.deepEqual(state, { shots: [], shotsFolder: null, shotsNext: null, shotsTotal: 0, before: null, after: null })
 })

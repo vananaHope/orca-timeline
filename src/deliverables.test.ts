@@ -2,7 +2,14 @@ import { mkdirSync, renameSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import { ACTIVE_GAP_MS, type ParsedTranscript } from './parsers/builder.ts'
-import { attentionFor, sessionStats, STUCK_IDLE_MS, workspaceFileIdentity, workspaceFiles } from './deliverables.ts'
+import {
+  attentionFor,
+  publicFiles,
+  sessionStats,
+  STUCK_IDLE_MS,
+  workspaceFileIdentity,
+  workspaceFiles
+} from './deliverables.ts'
 import type { SessionInfo } from './protocol.ts'
 import { link, sandbox, T0, write } from './test-fixtures.ts'
 
@@ -35,7 +42,7 @@ test('files: only plain files inside the workspace, relative, newest first, no l
     ]
     const files = workspaceFiles(touches, ws, process.platform)
     assert.deepEqual(
-      files,
+      publicFiles(files),
       [
         { path: 'docs/plan.md', name: 'plan.md', at: T0 + 3, kind: 'write', markdown: true },
         { path: 'src/a.ts', name: 'a.ts', at: T0 + 2, kind: 'edit', markdown: false }
@@ -205,6 +212,20 @@ test('files: a file is known by its identity; a swap, a link on the way or a pat
     write(join(outside, 'b.md'), '# b')
     if (link(outside, join(ws, 'linked'), 'dir')) assert.equal(workspaceFileIdentity(ws, 'linked/b.md'), null)
     assert.equal(workspaceFileIdentity(null, 'docs/a.md'), null)
+  } finally {
+    box.dispose()
+  }
+})
+
+test('files: each listed file carries its identity, and the shown list never does', () => {
+  const box = sandbox()
+  try {
+    const ws = join(box.root, 'ws')
+    write(join(ws, 'a.md'), 'a')
+    const files = workspaceFiles([{ path: 'a.md', kind: 'write', at: T0 }], ws, process.platform)
+    assert.equal(files.length, 1)
+    assert.equal(files[0].identity, workspaceFileIdentity(ws, 'a.md'), 'the identity is taken when the file is listed')
+    assert.ok(!('identity' in publicFiles(files)[0]), 'the panel never sees the identity')
   } finally {
     box.dispose()
   }

@@ -390,7 +390,7 @@ export class TurnBuilder {
   /**
    * A tool call ended. With `callId`, it settles that call: its files and task count only when it
    * succeeded, and only its own result answers the question it asked. With `inOrder` (Antigravity
-   * steps, which name no call), it settles the oldest unsettled call. Failures in a row are counted.
+   * steps, or a Claude or Codex result that names no call), it settles the oldest call that named none. Failures in a row are counted.
    */
   toolResult(
     at: number,
@@ -435,11 +435,14 @@ export class TurnBuilder {
     workspaces?: string[]
   }): ParsedTranscript {
     this.flush()
-    // Calls that name no call and never saw a step after them (the newest Antigravity step) count:
-    // their format records no result to wait for.
-    for (const id of this.unnamed) {
-      const call = this.pending.get(id)
-      if (call?.unnamed) this.commitFiles(call)
+    // Antigravity records no result to wait for: its calls that never saw a step after them (the
+    // newest step) count. Claude and Codex do record one, so a call of theirs with no result wrote
+    // nothing that counts.
+    if (this.agent === 'antigravity') {
+      for (const id of this.unnamed) {
+        const call = this.pending.get(id)
+        if (call?.unnamed) this.commitFiles(call)
+      }
     }
     return {
       agent: this.agent,

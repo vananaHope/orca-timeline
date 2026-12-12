@@ -50,16 +50,19 @@ export function workspaceFileIdentity(
  * paths resolved against it), plain files, no symbolic link or junction anywhere along their path.
  * Newest first, at most `MAX_DELIVERABLE_FILES`, paths relative with forward slashes.
  */
+/** A listed file with who it was when listed (`workspaceFileIdentity`); the identity stays in the worker. */
+export type ListedFile = FileDeliverable & { identity: string }
+
 export function workspaceFiles(
   touches: readonly (FileTouch & { at: number })[],
   workspacePath: string | null,
   platform: NodeJS.Platform = process.platform
-): FileDeliverable[] {
+): ListedFile[] {
   if (!workspacePath) return []
   const path = pathApi(platform)
   const root = normalizePath(workspacePath, platform)
   const seen = new Set<string>()
-  const out: FileDeliverable[] = []
+  const out: ListedFile[] = []
   for (const touch of touches) {
     if (out.length >= MAX_DELIVERABLE_FILES) break
     if (touch.kind === 'delete') continue
@@ -75,9 +78,11 @@ export function workspaceFiles(
     const key = platform === 'win32' ? relative.toLowerCase() : relative
     if (seen.has(key)) continue
     seen.add(key)
-    if (!workspaceFileIdentity(workspacePath, relative, platform)) continue
+    const identity = workspaceFileIdentity(workspacePath, relative, platform)
+    if (!identity) continue
     const name = path.basename(absolute)
     out.push({
+      identity,
       path: relative,
       name,
       at: touch.at,
@@ -86,6 +91,11 @@ export function workspaceFiles(
     })
   }
   return out
+}
+
+/** The files as the panel gets them: without their identities. */
+export function publicFiles(files: readonly ListedFile[]): FileDeliverable[] {
+  return files.map(({ identity: _identity, ...file }) => file)
 }
 
 export function sessionStats(

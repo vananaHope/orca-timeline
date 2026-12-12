@@ -1,9 +1,10 @@
 import { assert, test } from 'orca/testing'
 import type { ActiveWorkspace, InfoCard, Progress } from '../protocol'
-import { fakeSecrets, sensitiveUrls } from '../test-fixtures'
+import { fakeSecrets, secretUrlParams, sensitiveUrls, urlsWithSecrets } from '../test-fixtures'
 import {
   agentStrip,
   cardMarkdown,
+  settledDraft,
   optionLabel,
   progressLabel,
   progressSegments,
@@ -222,6 +223,30 @@ test('card Markdown: secrets in the title, summary and steps are masked; secret 
   assert.ok(md.includes('https://example.com/ok'))
 })
 
+test('card Markdown: the recent turns copied without a summary carry no URL signature or token value', () => {
+  const card: InfoCard = {
+    key: 'claude:s',
+    title: 'Upload',
+    goal: null,
+    status: null,
+    nextStep: null,
+    links: [],
+    stats: { turnCount: 2, fileCount: 0, commitCount: 0, shotCount: 0, activeMs: 0 },
+    progress: null,
+    recent: urlsWithSecrets()
+      .split('\n')
+      .map((text, i) => ({ role: i % 2 ? ('assistant' as const) : ('user' as const), text, at: i })),
+    engine: 'rules',
+    generatedAt: 1,
+    userPromptCount: 1,
+    pending: false,
+    notice: null
+  }
+  const md = cardMarkdown(card, card.stats, null)
+  for (const p of secretUrlParams) assert.ok(!md.includes(p.value), `${p.name}'s value is not copied`)
+  assert.ok(md.includes('X-Amz-Signature=[REDACTED]'))
+})
+
 test('sheets: those of a session close when another takes its place; the settings drawer stays', () => {
   const stack = new SheetStack<{ kind: string }, number>()
   stack.open({ kind: 'settings' }, 10, 'open:settings')
@@ -238,4 +263,12 @@ test('sheets: those of a session close when another takes its place; the setting
     false
   )
   assert.deepEqual(stack.back()?.position, 10, 'closing the drawer still gives the panel its place back')
+})
+
+test('settings: a save that answers clears only the draft it sent; typing done meanwhile stays', () => {
+  assert.equal(settledDraft('~/shots', '~/shots'), null, 'unchanged since sent: the saved value shows')
+  assert.equal(settledDraft('~/shots', '~/shots/app'), '~/shots/app', 'typed on while saving: kept')
+  assert.equal(settledDraft('5', ''), '', 'cleared while saving: kept empty, not refilled')
+  assert.equal(settledDraft(null, null), null)
+  assert.equal(settledDraft(null, '7'), '7', 'typed after a save that sent no draft: kept')
 })

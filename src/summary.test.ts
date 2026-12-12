@@ -3,7 +3,7 @@ import type { ParsedTranscript } from './parsers/builder.ts'
 import type { Turn } from './protocol.ts'
 import { buildExcerpt, isSensitiveUrl, redact } from './redact.ts'
 import { jsonBytes } from './budget.ts'
-import { fakeSecrets as fake, sensitiveUrls, unsplit } from './test-fixtures.ts'
+import { fakeSecrets as fake, secretUrlParams, sensitiveUrls, unsplit, urlsWithSecrets } from './test-fixtures.ts'
 import {
   buildCard,
   buildPrompt,
@@ -78,7 +78,7 @@ test('redact: every secret key, alone or in a longer name, quoted or not, whatev
     ['Coo~kie: sid=1; theme=dark', 'Coo~kie: [REDACTED]'],
     ['curl -H "Author~ization: Ba~sic YWJj" https://x.dev', 'curl -H "Author~ization: [REDACTED]" https://x.dev'],
     ['my~sql --pass~word s3c~r3t', 'my~sql --pass~word [REDACTED]'],
-    ['https://x.dev/cb?to~ken=abc,def&ok=1 next', 'https://x.dev/cb?to~ken=[REDACTED] next'],
+    ['https://x.dev/cb?to~ken=abc,def&ok=1 next', 'https://x.dev/cb?to~ken=[REDACTED]&ok=1 next'],
     ['client_sec~ret: "a quoted value cut before its end', 'client_sec~ret: "[REDACTED]'],
     ['PASS~WORD=[sec~ret]', 'PASS~WORD=[REDACTED]'],
     ['TO~KEN={raw} next', 'TO~KEN=[REDACTED] next'],
@@ -127,6 +127,34 @@ test('excerpt: secrets are masked before long text is cut, so a cut never leaves
   const excerpt = buildExcerpt({ title: 'T', firstPrompt: first, turns: [turn(1, 'user', text)] })
   assert.ok(!excerpt.includes(fake.githubToken('Q').slice(0, 5)), excerpt.slice(-200))
   assert.ok(!excerpt.includes('ZZZ'), 'a quoted value cut by the first-prompt limit is masked')
+})
+
+test('redact: signature and token values in URL queries and fragments are masked, the rest of the URL kept', () => {
+  const masked = redact(urlsWithSecrets())
+  for (const p of secretUrlParams) {
+    assert.ok(!masked.includes(p.value), `${p.name}'s value is masked`)
+    assert.ok(masked.includes(`${p.name}=[REDACTED]`), `${p.name} keeps its name`)
+  }
+  assert.ok(masked.includes('X-Amz-Algorithm=AWS4-HMAC-SHA256&'), 'a harmless parameter stays')
+  assert.ok(masked.includes('&w=640 now.') && masked.includes('&state=ok'), 'what follows a masked value stays')
+  for (const plain of [
+    'https://x.dev/search?q=token+rotation&page=2&author=kim',
+    'https://x.dev/a?keyword=k&sort=asc'
+  ]) {
+    assert.equal(redact(plain), plain, 'parameters that carry no secret stay')
+  }
+})
+
+test('excerpt: the Haiku excerpt never carries a URL signature or token value', () => {
+  const turns = urlsWithSecrets()
+    .split('\n')
+    .map((line, i) => turn(i, i % 2 ? 'assistant' : 'user', line))
+  const excerpt = buildExcerpt(
+    { title: 'T', firstPrompt: urlsWithSecrets().split('\n')[0], turns },
+    { recentTurns: 30 }
+  )
+  for (const p of secretUrlParams) assert.ok(!excerpt.includes(p.value), `${p.name}'s value stays out of the excerpt`)
+  assert.ok(excerpt.includes('[REDACTED]'))
 })
 
 const count = (promptCount: number): PromptCursor => ({ promptCount, promptTimes: [] })

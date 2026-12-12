@@ -332,6 +332,39 @@ export const sensitiveUrls = {
 }
 
 /**
+ * Query and fragment parameters that carry a signature or token, each with its own fake value,
+ * put together at run time: `redact` keeps the URL and the harmless parameters, never the values.
+ */
+export const secretUrlParams = [
+  'sig',
+  'signature',
+  'X-Amz-Signature',
+  'X-Amz-Credential',
+  'X-Amz-Security-Token',
+  'token',
+  'access_token',
+  'api_key',
+  'key',
+  'auth',
+  'secret',
+  'client_secret',
+  'code'
+].map((name, i) => ({ name, value: glue('Rv', String.fromCharCode(65 + i).repeat(20), '0x9') }))
+
+/** One signed URL carrying every parameter above among harmless ones, and one URL per parameter. */
+export function urlsWithSecrets(): string {
+  const all = secretUrlParams.map((p) => glue(p.name, '=', p.value)).join('&')
+  const one = secretUrlParams.map((p, i) =>
+    glue('https://h', String(i), '.example.com/x?', p.name, '=', p.value, '&w=1')
+  )
+  return [
+    glue('Signed: https://bucket.example.com/f.png?X-Amz-Algorithm=AWS4-HMAC-SHA256&', all, '&w=640 now.'),
+    glue('Hash: https://example.com/app#', secretUrlParams[6].name, '=', secretUrlParams[6].value, '&state=ok'),
+    ...one
+  ].join('\n')
+}
+
+/**
  * Masking cases are written with key words split by `~` (`pass~word=...`, `--pass~word ...`,
  * `Author~ization: Ba~sic ...`), so a secret scanner reading the source sees no assignment, CLI
  * flag or auth header; the tests remove the `~` before running them.

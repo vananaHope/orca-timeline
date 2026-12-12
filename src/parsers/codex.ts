@@ -63,10 +63,18 @@ class MessageDeduper {
 }
 
 /**
- * Whether a Codex tool output reports success: a JSON `metadata.exit_code`, an `Exit code: N`
- * line, or a failed status; anything else counts as success.
+ * What Codex writes back when a patch was not applied: verification failed, or the user turned
+ * it down. Such an output wrote nothing, whatever exit code may come with it.
+ */
+const PATCH_FAILED_RE =
+  /\bapply_patch verification failed\b|\bfailed to apply patch\b|\bpatch (?:was )?rejected\b|\b(?:rejected|declined|denied|aborted|cancell?ed) by (?:the )?user\b/i
+
+/**
+ * Whether a Codex tool output reports success: no failed patch, a JSON `metadata.exit_code`, an
+ * `Exit code: N` line, or a status that is not a failure; anything else counts as success.
  */
 export function codexOutputOk(output: unknown): boolean {
+  if (typeof output === 'string' && PATCH_FAILED_RE.test(output)) return false
   let value: unknown = output
   if (typeof value === 'string' && value.trim().startsWith('{')) {
     try {
@@ -77,6 +85,7 @@ export function codexOutputOk(output: unknown): boolean {
   }
   const record = asRecord(value)
   if (record) {
+    if (typeof record.output === 'string' && PATCH_FAILED_RE.test(record.output)) return false
     const meta = asRecord(record.metadata)
     const code = meta?.exit_code ?? record.exit_code ?? record.exitCode
     if (typeof code === 'number') return code === 0
@@ -178,10 +187,9 @@ export function parseCodexEntries(
       builder.tool(toolName(name), at, { asks: ASK_TOOLS.test(name), input, callId: asString(payload.call_id) })
       builder.toolText(jsonText(input), at)
     } else if (payloadType === 'function_call_output' || payloadType === 'custom_tool_call_output') {
-      builder.toolResult(at, codexOutputOk(payload.output), {
-        callId: asString(payload.call_id),
-        output: payload.output
-      })
+      // An output that names no call settles the oldest call that named none either.
+      const callId = asString(payload.call_id)
+      builder.toolResult(at, codexOutputOk(payload.output), { callId, output: payload.output, inOrder: !callId })
       builder.toolText(jsonText(payload.output), at)
     }
   }

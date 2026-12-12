@@ -160,6 +160,14 @@ export class SheetStack<T, P = number> {
   }
 }
 
+/**
+ * A settings field's draft once its save has answered: cleared (the field shows the saved value)
+ * when it still holds what was sent; kept when the person typed on while the save ran.
+ */
+export function settledDraft(sent: string | null, current: string | null): string | null {
+  return current === sent ? null : current
+}
+
 /** The rule agents follow to save screenshots the Timeline shows, for `CLAUDE.md` / `AGENTS.md`. */
 export function screenshotRule(folder: string): string {
   const root = (folder.trim() || '~/screenshots').replace(/[\\/]+$/, '')

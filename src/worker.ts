@@ -10,7 +10,14 @@ import {
   writeCompareFile,
   type OwnedCompareFile
 } from './compare.ts'
-import { attentionFor, sessionStats, workspaceFileIdentity, workspaceFiles } from './deliverables.ts'
+import {
+  attentionFor,
+  publicFiles,
+  sessionStats,
+  workspaceFileIdentity,
+  workspaceFiles,
+  type ListedFile
+} from './deliverables.ts'
 import { runClaude, type ClaudeRunner } from './exec.ts'
 import { findImagePaths } from './extract.ts'
 import { runGit, sessionCommits, type GitRunner } from './git.ts'
@@ -108,7 +115,7 @@ type HookShot = { path: string; at: number; workspaceId: string | null; terminal
 
 /** Files, commits and what needs the person, for one session. */
 type SessionExtras = {
-  files: FileDeliverable[]
+  files: ListedFile[]
   commits: CommitRef[]
   git: boolean
   attention: AttentionItem[]
@@ -297,10 +304,12 @@ export function createWorker(deps: WorkerDeps) {
     }
 
     /** Files and commits per session, until its transcript changes or `EXTRAS_TTL_MS` passes. */
-    const extrasCache = new Map<
-      string,
-      { stamp: string; at: number; files: FileDeliverable[]; commits: CommitRef[]; git: boolean }
-    >()
+    const extrasCache = new Map<string, { stamp: string; at: number; commits: CommitRef[]; git: boolean }>()
+    /**
+     * The files each session's Deliverables last listed, with who each file was then (`device:inode`),
+     * by focus and session: `file.open` opens only one of them, and only while it is still that file.
+     */
+    const approvedFiles = new Map<string, Map<string, string>>()
     /** Shots each session's timeline showed last, for the card's counts. */
     const shotCounts = new Map<string, number>()
 
@@ -311,19 +320,20 @@ export function createWorker(deps: WorkerDeps) {
       const path = focused.ref.path
       const stamp = JSON.stringify([path, parsed?.bytes ?? 0, parsed?.updatedAt ?? 0, info?.running ?? false])
       let cached = extrasCache.get(key)
+      // Files are listed fresh each time (a few `lstat`s); only the `git log` run is kept a while.
+      const files = workspaceFiles(parsed?.files ?? [], path, deps.env.platform)
       if (!cached || cached.stamp !== stamp || now - cached.at > EXTRAS_TTL_MS || now < cached.at) {
-        const files = workspaceFiles(parsed?.files ?? [], path, deps.env.platform)
         const window = commitWindow(parsed, info, now)
         const { git, commits } =
           path && window
             ? await sessionCommits(path, window.from, window.to, deps.git ?? runGit, deps.env.platform)
             : { git: false, commits: [] }
-        cached = { stamp, at: now, files, commits, git }
+        cached = { stamp, at: now, commits, git }
         extrasCache.set(key, cached)
         if (extrasCache.size > 30) extrasCache.delete(extrasCache.keys().next().value!)
       }
       return {
-        files: cached.files,
+        files,
         commits: cached.commits,
         git: cached.git,
         attention: attentionFor(parsed, info, now),
@@ -421,7 +431,20 @@ export function createWorker(deps: WorkerDeps) {
       const links: LinkRef[] = (tracker.transcript(session.key)?.links ?? []).filter(
         (l) => typeof l.url === 'string' && l.url.length <= MAX_CARD_URL_CHARS && !isSensitiveUrl(l.url)
       )
-      return fitItem({ files: found.files, commits: found.commits, links, git: found.git }, DELIVERABLES_BUDGET_BYTES)
+      const answer = fitItem(
+        { files: publicFiles(found.files), commits: found.commits, links, git: found.git },
+        DELIVERABLES_BUDGET_BYTES
+      )
+      // Approved for `file.open`: the files this answer lists, each as the file it is now.
+      const shown = new Set(answer.files.map((f) => f.path))
+      const approvalKey = `${focusKey(session.focused)}|${session.key}`
+      approvedFiles.delete(approvalKey)
+      approvedFiles.set(
+        approvalKey,
+        new Map(found.files.filter((f) => shown.has(f.path)).map((f) => [f.path, f.identity]))
+      )
+      if (approvedFiles.size > 30) approvedFiles.delete(approvedFiles.keys().next().value!)
+      return answer
     })
 
     orca.panels.handle('file.open', async ({ key: asked, path }) => {
@@ -429,29 +452,34 @@ export function createWorker(deps: WorkerDeps) {
       const session = await focusedSession(asked)
       if (!session) throw notInWorkspace()
       const { focused, key } = session
+      // Only a file the panel was shown in this session's Deliverables, and only while it is the file it was then.
+      const listed = approvedFiles.get(`${focusKey(focused)}|${key}`)?.get(path)
+      if (!listed) throw notOneOfItsFiles()
       /**
        * Checked again right before each `editor.open`, never from a cache: the same workspace still
-       * has the focus, the session still belongs to it, its transcript still names the file, and
-       * the file is still the plain file inside the workspace it was (no link swapped in since).
+       * has the focus, the session is still in its freshly listed sessions, its transcript still
+       * names the file, and the file is still the one listed (same device and inode, no link on the way).
        */
-      const verify = async (identity: string | null): Promise<string> => {
+      const verify = async (): Promise<void> => {
         const now = await tracker.focusedWorkspace()
-        if (!now || focusKey(now) !== focusKey(focused) || !(await tracker.belongsToFocused(key, now))) {
+        if (
+          !now ||
+          focusKey(now) !== focusKey(focused) ||
+          !(await tracker.belongsToFocused(key, now, { fresh: true }))
+        ) {
           throw notInWorkspace()
         }
         const files = workspaceFiles(tracker.transcript(key)?.files ?? [], now.ref.path, deps.env.platform)
         if (!files.some((f) => f.path === path)) throw notOneOfItsFiles()
-        const current = workspaceFileIdentity(now.ref.path, path, deps.env.platform)
-        if (!current || (identity !== null && current !== identity)) throw notOneOfItsFiles()
-        return current
+        if (workspaceFileIdentity(now.ref.path, path, deps.env.platform) !== listed) throw notOneOfItsFiles()
       }
       if (!focused.ref.id) throw notOneOfItsFiles()
-      const identity = await verify(null)
+      await verify()
       try {
         await orca.host.call('editor.open', { workspaceId: focused.ref.id, path })
       } catch (error) {
         if (!focused.contextId || focused.contextId === focused.ref.id) throw error
-        await verify(identity)
+        await verify()
         await orca.host.call('editor.open', { workspaceId: focused.contextId, path })
       }
       return { opened: true }

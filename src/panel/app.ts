@@ -22,6 +22,7 @@ import { createSlider, type Slider } from '../ui/slider'
 import {
   ATTENTION_TICK_MS,
   canSummarize,
+  clearShots,
   isFrameVisible,
   loadSessionParts,
   PairLoadGate,
@@ -51,6 +52,7 @@ import {
   progressLabel,
   progressSegments,
   screenshotRule,
+  settledDraft,
   SheetStack,
   statsLine
 } from './view'
@@ -210,6 +212,16 @@ function resetSession() {
   }
 }
 
+/**
+ * Forgets the previous workspace's shots at once, with the inline comparison picked from them: a
+ * slow or failing list for the new workspace never leaves the old thumbnails or folder on show.
+ */
+function forgetShots() {
+  shotsWorkspace += 1
+  clearShots(state)
+  inlineSlider = null
+}
+
 /** The tab or visibility changed: load what was kept while the Timeline was out of sight. */
 function viewChanged(): void {
   if (gate.resume(panelView())) void loadSession()
@@ -228,8 +240,7 @@ async function loadSessions() {
     state.error = null
     if (workspaceChanged) {
       state.pinned = false
-      state.before = null
-      state.after = null
+      forgetShots()
     }
     const stillThere = state.selectedKey && result.sessions.some((s) => s.key === state.selectedKey)
     const previous = state.selectedKey
@@ -317,14 +328,17 @@ async function loadOlderTurns() {
 }
 
 let shotsSeq = 0
+/** Counts workspace changes: a shots answer asked for in an earlier workspace is dropped. */
+let shotsWorkspace = 0
 async function loadShots(more = false) {
   const cursor = more ? state.shotsNext : null
   if (more && cursor === null) return
   const seq = ++shotsSeq
   const key = state.selectedKey
+  const workspace = shotsWorkspace
   try {
     const result = await orca.plugin.request('shots.list', { key, cursor })
-    if (seq !== shotsSeq || key !== state.selectedKey) return
+    if (seq !== shotsSeq || key !== state.selectedKey || workspace !== shotsWorkspace) return
     const known = new Set(state.shots.map((s) => s.id))
     state.shots = more ? [...state.shots, ...result.shots.filter((s) => !known.has(s.id))] : result.shots
     state.shotsFolder = result.folder
@@ -341,6 +355,7 @@ async function loadShots(more = false) {
       state.after = null
     render()
   } catch (error) {
+    if (seq !== shotsSeq || workspace !== shotsWorkspace) return
     state.error = message(error)
     render()
   }
@@ -367,11 +382,13 @@ async function loadSettings() {
 }
 
 async function saveSetting(key: string, value: string | number | boolean) {
+  // What the field held when the value was sent: an edit made while the save runs is kept.
+  const field = key === 'screenshotsDir' ? 'folder' : key === 'summaryEveryPrompts' ? 'every' : null
+  const sent = field ? settingsDraft[field] : null
   try {
     await orca.settings.set(key, value)
-    // Saved: the field shows the saved value from now on, not what was typed before.
-    if (key === 'screenshotsDir') settingsDraft.folder = null
-    if (key === 'summaryEveryPrompts') settingsDraft.every = null
+    // Saved: the field shows the saved value from now on, unless the person typed on meanwhile.
+    if (field) settingsDraft[field] = settledDraft(sent, settingsDraft[field])
     state.settings = { ...(state.settings ?? {}), [key]: value }
     toast('Setting saved')
     if (key === 'screenshotsDir') void loadShots()
@@ -2051,7 +2068,8 @@ export function start(): void {
   })
   // No event comes while an agent sits silent: look again now and then, so Stuck shows in time.
   setInterval(() => {
-    if (state.view === 'session' && tickRefreshes(state.timeline?.session)) refreshSession()
+    const listed = state.sessions.find((s) => s.key === state.selectedKey)
+    if (state.view === 'session' && tickRefreshes(state.timeline?.session, listed)) refreshSession()
   }, ATTENTION_TICK_MS)
   void loadSessions()
   void loadActive()

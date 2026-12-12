@@ -40,7 +40,7 @@ const NUMBER = String.raw`-?\d+(?:\.\d+)?`
  * objects or lists (`{"user": ...}`, `[{...}]`), whose own keys are checked one by one and would
  * lose their names if it were masked whole; and a list of numbers (a count such as `[1, 2]`).
  */
-const VALUE = String.raw`("(?:[^"\\\n]|\\.)*(?:"|$)|'(?:[^'\\\n]|\\.)*(?:'|$)|\[\s*${QUOTED_ITEM}(?:\s*,\s*${QUOTED_ITEM})*\s*\]?|(?!\[REDACTED\](?:["'\s]|$)|\{\s*["'}]|\[\s*[\[{"'\]]|\[\s*${NUMBER}(?:\s*,\s*${NUMBER})*\s*\])\S+)`
+const VALUE = String.raw`("(?:[^"\\\n]|\\.)*(?:"|$)|'(?:[^'\\\n]|\\.)*(?:'|$)|\[\s*${QUOTED_ITEM}(?:\s*,\s*${QUOTED_ITEM})*\s*\]?|(?!\[REDACTED\](?:["'\s&#]|$)|\{\s*["'}]|\[\s*[\[{"'\]]|\[\s*${NUMBER}(?:\s*,\s*${NUMBER})*\s*\])\S+)`
 
 /** An auth or cookie header (`Authorization`, `Cookie`, `X-Api-Key`, ...) whose whole value is the secret, in a line or a quoted string. */
 const SECRET_HEADER =
@@ -63,9 +63,26 @@ function maskValue(head: string, value: string): string {
   return `${head}${MASK}`
 }
 
+/**
+ * Query and fragment parameter names whose value is a secret in a URL: signatures, credentials,
+ * tokens and keys (`?sig=`, `&X-Amz-Signature=`, `&X-Amz-Credential=`, `#access_token=`, `&key=`).
+ */
+const SECRET_PARAM_NAME_RE =
+  /^(?:[\w.-]*?(?:passw(?:or)?d|passphrase|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|credential|signature|session[_-]?(?:key|id|token)|auth(?!or))[\w.-]*|sig|key|code|jwt|otp|ticket|pwd)$/i
+
+/** `?name=value`, `&name=value`, `#name=value` or `;name=value` in a URL: the value runs to the next `&`, `#` or space. */
+const URL_PARAM_RE = /([?&#;])([A-Za-z0-9_.\-[\]]{1,64})=([^&#\s"'<>`)\]]*)/g
+
+/** Masks the value of every URL parameter named after a secret, wherever the URL sits in the text. */
+function maskUrlParams(text: string): string {
+  return text.replace(URL_PARAM_RE, (whole, sep: string, name: string, value: string) =>
+    value && value !== MASK && SECRET_PARAM_NAME_RE.test(name) ? `${sep}${name}=${MASK}` : whole
+  )
+}
+
 /** Masks every secret in `text`. Run it before any text is cut short: a cut must never expose part of a secret. */
 export function redact(text: string): string {
-  let out = text
+  let out = maskUrlParams(text)
   for (const [pattern, replacement] of PATTERNS) out = out.replace(pattern, replacement)
   out = out.replace(SECRET_HEADER, (_, head: string) => `${head}${MASK}`)
   out = out.replace(SECRET_ASSIGNMENT, (_, head: string, value: string) => maskValue(head, value))
