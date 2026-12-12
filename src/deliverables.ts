@@ -1,9 +1,9 @@
 // What a session produced and what it needs: the workspace files it wrote, its counts, and the
 // questions and stuck states the person should see. Pure but for the file checks.
-import { lstatSync } from 'node:fs'
+import { lstatSync, realpathSync } from 'node:fs'
 import type { FileTouch } from './activity.ts'
 import type { ParsedTranscript } from './parsers/builder.ts'
-import { hasUntrustedLink, isInside, normalizePath, pathApi } from './paths.ts'
+import { hasUntrustedLink, isInside, normalizePath, pathApi, samePath } from './paths.ts'
 import type { AttentionItem, FileDeliverable, SessionInfo, SessionStats } from './protocol.ts'
 import { preview } from './extract.ts'
 
@@ -16,6 +16,34 @@ export const STUCK_FAILURES = 3
 
 /** Folders whose files are never deliverables: dependencies, Git's own, the compare files. */
 const SKIPPED_SEGMENT_RE = /(^|\/)(node_modules|\.git|\.session-timeline)(\/|$)/i
+
+/**
+ * Who a workspace file is now, or null when it may not be opened: `relative` must stay inside the
+ * workspace, be a plain file with no symbolic link or junction anywhere along its path, and resolve
+ * (`realpath`) to itself. The answer (`device:inode`) changes when the file is swapped for another.
+ */
+export function workspaceFileIdentity(
+  workspacePath: string | null,
+  relative: string,
+  platform: NodeJS.Platform = process.platform
+): string | null {
+  if (!workspacePath || !relative || relative.length > 4096 || /^[\\/]|^[A-Za-z]:|\0/.test(relative)) return null
+  const path = pathApi(platform)
+  const absolute = path.resolve(workspacePath, relative)
+  if (!isInside(absolute, workspacePath, platform) || samePath(absolute, workspacePath, platform)) return null
+  if (SKIPPED_SEGMENT_RE.test(relative.replace(/\\/g, '/'))) return null
+  try {
+    if (hasUntrustedLink(absolute, platform)) return null
+    const stat = lstatSync(absolute, { bigint: true })
+    if (!stat.isFile()) return null
+    const real = realpathSync.native(absolute)
+    const realRoot = realpathSync.native(workspacePath)
+    if (!samePath(real, absolute, platform) && !isInside(real, realRoot, platform)) return null
+    return `${stat.dev}:${stat.ino}`
+  } catch {
+    return null
+  }
+}
 
 /**
  * The workspace files a session wrote or edited that still exist: inside the workspace (relative
@@ -47,11 +75,7 @@ export function workspaceFiles(
     const key = platform === 'win32' ? relative.toLowerCase() : relative
     if (seen.has(key)) continue
     seen.add(key)
-    try {
-      if (hasUntrustedLink(absolute, platform) || !lstatSync(absolute).isFile()) continue
-    } catch {
-      continue
-    }
+    if (!workspaceFileIdentity(workspacePath, relative, platform)) continue
     const name = path.basename(absolute)
     out.push({
       path: relative,

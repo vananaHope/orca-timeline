@@ -1,6 +1,8 @@
 import { assert, test } from 'orca/testing'
+import { fakeSecrets } from './test-fixtures.ts'
 import {
   askedQuestion,
+  createdTaskId,
   fileChangeFiles,
   fileTouches,
   MAX_STEPS,
@@ -137,4 +139,50 @@ test('questions: AskUserQuestion, request_user_input and plain questions', () =>
   assert.equal(codex?.options[0]?.label, '5173')
   assert.equal(askedQuestion({ message: 'Approve?' })?.question, 'Approve?')
   assert.equal(askedQuestion({})?.question ?? null, null)
+})
+
+test('progress: a checklist longer than the steps carried still counts every status', () => {
+  const tracker = new ProgressTracker()
+  const steps = Array.from({ length: 100 }, (_, i) => ({
+    content: `step ${i}`,
+    status: i < 70 ? 'completed' : i < 90 ? 'pending' : 'in_progress'
+  }))
+  tracker.apply(progressEvent('TodoWrite', { todos: steps })!, 1)
+  const snap = tracker.snapshot()!
+  assert.equal(snap.steps.length, MAX_STEPS)
+  assert.deepEqual(snap.counts, { done: 70, in_progress: 10, blocked: 0, pending: 20 })
+})
+
+test('progress: TaskCreate results name the task id in any of their shapes', () => {
+  assert.equal(createdTaskId('Task #7 created successfully: Write it'), '7')
+  assert.equal(createdTaskId([{ type: 'text', text: 'Task 3 was created' }]), '3')
+  assert.equal(createdTaskId({ task: { id: '12', subject: 'x' } }), '12')
+  assert.equal(createdTaskId([{ task: { id: 4 } }, 'ok']), '4')
+  assert.equal(createdTaskId(JSON.stringify({ taskId: 'abc-1' })), 'abc-1')
+  assert.equal(createdTaskId('ok'), null)
+  assert.equal(createdTaskId(undefined), null)
+})
+
+test('progress: a step created by a call waits for its id, then takes it; a failed call drops it', () => {
+  const tracker = new ProgressTracker()
+  tracker.apply({ kind: 'create', text: 'A', status: 'pending', id: null, callId: 'c1' }, 1)
+  tracker.apply({ kind: 'create', text: 'B', status: 'pending', id: null, callId: 'c2' }, 1)
+  tracker.apply({ kind: 'create', text: 'C', status: 'pending', id: null, callId: 'c3' }, 1)
+  tracker.settle('c1', true, '40')
+  tracker.settle('c2', false, null)
+  tracker.settle('c3', true, null)
+  tracker.apply({ kind: 'update', id: '40', status: 'done', text: null }, 2)
+  tracker.apply({ kind: 'update', id: '3', status: 'in_progress', text: null }, 2)
+  assert.deepEqual(tracker.snapshot()?.steps, [
+    { text: 'A', status: 'done' },
+    { text: 'C', status: 'in_progress' }
+  ])
+})
+
+test('progress and questions: secrets in step and question text are masked', () => {
+  const token = fakeSecrets.githubToken()
+  const event = progressEvent('TodoWrite', { todos: [{ content: `Rotate ${token}`, status: 'pending' }] })
+  assert.ok(event?.kind === 'replace' && !event.steps[0]!.text.includes(token))
+  const asked = askedQuestion({ question: `Use ${token}?`, options: [`Yes, ${token}`] })
+  assert.ok(asked && !asked.question.includes(token) && !asked.options[0]!.label.includes(token))
 })

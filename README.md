@@ -121,11 +121,20 @@ The plugin runs as a `trusted-worker` (its own Node process with your user accou
 - Commits come from a read-only `git log` (at most 50, in the session's time window), run like `claude`: a
   verified absolute `git` (`git.exe` on Windows, never a `.cmd`), no shell, `windowsHide`, killed after 5 seconds,
   at most 1 MiB of output, with prompts, optional locks, pagers, fsmonitor, external diff and text conversion
-  off. It runs only in a workspace that is itself a Git checkout reached through no symbolic link or junction.
+  off. Variables that would point it at another repository, index, object store or config (`GIT_DIR`,
+  `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_CONFIG_*`, …) are removed from its environment. It runs only in a
+  workspace that is itself a Git checkout reached through no symbolic link or junction, and only when
+  `git rev-parse` names that workspace as the top of the checkout (a linked worktree's `.git` must point back).
 - Files come from the agent's own write and edit tool calls (`Write`, `Edit`, `MultiEdit`, `apply_patch`, Codex
   file changes, Antigravity's `write_to_file` / `replace_file_content`, …). Only plain files inside the workspace
   are listed (no path outside it, no symbolic link or junction on the way, nothing under `.git/`,
-  `node_modules/` or `.session-timeline/`), and `file.open` opens only a path that list holds.
+  `node_modules/` or `.session-timeline/`), and only when the call's own result says it succeeded. `file.open`
+  checks everything again right before each `editor.open`, never from a cache: the same workspace has the focus,
+  the session belongs to it, its transcript names the file, and the file is still the same plain file (same
+  device and inode, no link swapped in).
+- Links that carry a secret (`?token=`, `&sig=`, `user:password@`, …) are never listed, shown or copied; the Info
+  Card's Markdown copy masks secrets in its title, summary and checklist. Session keys over 256 characters are
+  refused, titles are cut to 300, and every answer is checked whole against its byte budget before it leaves.
 - Panels and the compare editor cannot read files or name one: the worker gives each image it listed a random id
   and serves only those, in chunks of 288 KiB, after checking that the file is still the same plain file (no
   symbolic link or junction anywhere in its path, same device and inode). A shot id is tied to the workspace it

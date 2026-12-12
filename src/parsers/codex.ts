@@ -82,12 +82,19 @@ export function codexOutputOk(output: unknown): boolean {
     if (typeof code === 'number') return code === 0
     if (typeof record.success === 'boolean') return record.success
     const status = asString(record.status)
-    if (status) return !/fail|error/i.test(status)
+    if (status) return !/fail|error|declin|reject|cancel|abort|denied/i.test(status)
     if (typeof record.output === 'string') return codexOutputOk(record.output)
     return true
   }
   const m = typeof value === 'string' ? /^(?:Exit code|Process exited with code):?\s*(-?\d+)/im.exec(value) : null
   return m ? Number(m[1]) === 0 : true
+}
+
+let itemCalls = 0
+
+/** A completed item's own id, or one made up for it: its call and result come together. */
+function itemCallId(item: Record<string, unknown>, at: number): string {
+  return asString(item.id) ?? `item:${at}:${++itemCalls}`
 }
 
 /** Codex's shell tool names, folded into one so a turn lists `shell` once whichever source named it. */
@@ -136,12 +143,15 @@ export function parseCodexEntries(
       if (itemType === 'UserMessage') user(itemText(item.content), 'item', at)
       else if (itemType === 'AgentMessage') assistant(itemText(item.content), 'item', at)
       else if (itemType === 'CommandExecution') {
-        builder.tool('shell', at)
-        builder.toolResult(at, codexOutputOk(item))
+        const callId = itemCallId(item, at)
+        builder.tool('shell', at, { callId })
+        builder.toolResult(at, codexOutputOk(item), { callId })
         builder.toolText(jsonText(item), at)
       } else if (itemType === 'FileChange') {
-        builder.tool('apply_patch', at, { input: item })
-        builder.toolResult(at, codexOutputOk({ status: item.status }))
+        // A completed item carries its own outcome: a failed or declined patch wrote nothing.
+        const callId = itemCallId(item, at)
+        builder.tool('apply_patch', at, { input: item, callId })
+        builder.toolResult(at, codexOutputOk({ status: item.status }), { callId })
         builder.toolText(jsonText(item), at)
       } else if (itemType === 'TodoList' || itemType === 'Plan') {
         builder.tool('update_plan', at, { input: { items: item.items ?? item.plan ?? item.steps } })
@@ -165,10 +175,13 @@ export function parseCodexEntries(
     } else if (payloadType === 'function_call' || payloadType === 'custom_tool_call') {
       const name = asString(payload.name) ?? 'tool'
       const input = payload.arguments ?? payload.input
-      builder.tool(toolName(name), at, { asks: ASK_TOOLS.test(name), input })
+      builder.tool(toolName(name), at, { asks: ASK_TOOLS.test(name), input, callId: asString(payload.call_id) })
       builder.toolText(jsonText(input), at)
     } else if (payloadType === 'function_call_output' || payloadType === 'custom_tool_call_output') {
-      builder.toolResult(at, codexOutputOk(payload.output))
+      builder.toolResult(at, codexOutputOk(payload.output), {
+        callId: asString(payload.call_id),
+        output: payload.output
+      })
       builder.toolText(jsonText(payload.output), at)
     }
   }

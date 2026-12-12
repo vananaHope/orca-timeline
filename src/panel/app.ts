@@ -14,15 +14,19 @@ import type {
   Turn,
   WorkspaceRef
 } from '../protocol'
+import { isSensitiveUrl } from '../redact'
 import { copyText, h, icon, openExternal } from '../ui/dom'
 import { ago, clock, duration, stamp } from '../ui/format'
 import { fillThumb, loadImage } from '../ui/images'
 import { createSlider, type Slider } from '../ui/slider'
 import {
+  ATTENTION_TICK_MS,
   canSummarize,
   isFrameVisible,
   loadSessionParts,
   PairLoadGate,
+  refreshesQuietly,
+  tickRefreshes,
   TimelineRefreshGate,
   type PanelView
 } from './refresh'
@@ -184,8 +188,26 @@ function panelView(): PanelView {
 
 /** Loads the session when the Timeline shows; otherwise keeps the change for when it does. */
 function refreshSession(): void {
-  if (gate.request(panelView())) void loadSession()
-  else if (state.view === 'session' && state.tab === 'deliverables') void loadDeliverables()
+  const view = panelView()
+  // On Deliverables the summary waits for the Timeline, but Questions and Stuck above it stay live.
+  if (gate.request(view) || refreshesQuietly(view)) void loadSession()
+}
+
+/** Sheets that show one session's details: they close when another session or workspace takes its place. */
+const sessionSheet = (sheet: Sheet) => sheet.kind !== 'settings'
+
+/** Forgets what the panel showed of the previous session: its timeline, card, open turns and sheets. */
+function resetSession() {
+  state.expanded.clear()
+  state.openTurns.clear()
+  state.timeline = null
+  state.card = null
+  state.deliverables = null
+  state.linksOpen = false
+  if (sheets.some(sessionSheet)) {
+    sheets.drop(sessionSheet)
+    restoreAt = null
+  }
 }
 
 /** The tab or visibility changed: load what was kept while the Timeline was out of sight. */
@@ -210,7 +232,10 @@ async function loadSessions() {
       state.after = null
     }
     const stillThere = state.selectedKey && result.sessions.some((s) => s.key === state.selectedKey)
+    const previous = state.selectedKey
     if (!state.pinned || !stillThere) state.selectedKey = result.selectedKey
+    // Another session or workspace took the place: nothing of the previous one stays open on top of it.
+    if (workspaceChanged || state.selectedKey !== previous) resetSession()
     state.loading = false
     render()
     refreshSession()
@@ -239,7 +264,8 @@ async function loadSession(forceSummary = false) {
     () => orca.plugin.request('session.timeline', { key }),
     () => orca.plugin.request('session.summary', { key, force: forceSummary, allowSummarize })
   )
-  if (seq !== sessionSeq) return
+  // A newer load, or another session selected meanwhile: this answer is for a view no longer shown.
+  if (seq !== sessionSeq || key !== state.selectedKey) return
   const timeline = loaded.timeline
   if (timeline) {
     // Older turns the person loaded stay below the refreshed newest page, while the transcript window is the same.
@@ -295,9 +321,10 @@ async function loadShots(more = false) {
   const cursor = more ? state.shotsNext : null
   if (more && cursor === null) return
   const seq = ++shotsSeq
+  const key = state.selectedKey
   try {
-    const result = await orca.plugin.request('shots.list', { key: state.selectedKey, cursor })
-    if (seq !== shotsSeq) return
+    const result = await orca.plugin.request('shots.list', { key, cursor })
+    if (seq !== shotsSeq || key !== state.selectedKey) return
     const known = new Set(state.shots.map((s) => s.id))
     state.shots = more ? [...state.shots, ...result.shots.filter((s) => !known.has(s.id))] : result.shots
     state.shotsFolder = result.folder
@@ -342,6 +369,9 @@ async function loadSettings() {
 async function saveSetting(key: string, value: string | number | boolean) {
   try {
     await orca.settings.set(key, value)
+    // Saved: the field shows the saved value from now on, not what was typed before.
+    if (key === 'screenshotsDir') settingsDraft.folder = null
+    if (key === 'summaryEveryPrompts') settingsDraft.every = null
     state.settings = { ...(state.settings ?? {}), [key]: value }
     toast('Setting saved')
     if (key === 'screenshotsDir') void loadShots()
@@ -357,12 +387,7 @@ function selectSession(key: string) {
   state.selectedKey = key
   state.pinned = true
   state.menuOpen = false
-  state.expanded.clear()
-  state.openTurns.clear()
-  state.timeline = null
-  state.card = null
-  state.deliverables = null
-  state.linksOpen = false
+  resetSession()
   render()
   refreshSession()
   void loadShots()
@@ -577,6 +602,7 @@ function stripRow() {
 }
 
 function deliverableTotal(): number {
+  if (!state.selectedKey) return state.shotsTotal
   const d = state.deliverables?.key === state.selectedKey ? state.deliverables.value : null
   if (!d) {
     const stats = state.timeline?.stats
@@ -723,7 +749,8 @@ function infoCard() {
   )
   const goal = card.goal ?? card.title
   const now = Date.now()
-  const links = card.links
+  // The worker leaves secret links out; one that slips through is not drawn either.
+  const links = card.links.filter((link) => !isSensitiveUrl(link.url))
   return h(
     'section',
     { class: 'card', 'aria-label': 'Info card' },
@@ -1074,6 +1101,7 @@ function filterChips(data: TimelineData) {
         {
           class: `chipbtn ${state.filter === f.id ? 'on' : ''}`,
           'aria-pressed': String(state.filter === f.id),
+          [FOCUS_ATTR]: `filter:${f.id}`,
           on: {
             click: () => {
               state.filter = f.id
@@ -1378,14 +1406,28 @@ function linkItem(link: LinkRef, now: number) {
   )
 }
 
-function section(title: string, n: number, content: Node | Node[] | null, empty: string) {
-  return h('section', { class: 'dsec' }, h('h3', null, title, count(n)), n ? content : h('p', { class: 'hint' }, empty))
+/** A Deliverables section; `empty` null shows `content` even with nothing in it (it says so itself). */
+function section(title: string, n: number, content: Node | Node[] | null, empty: string | null) {
+  return h(
+    'section',
+    { class: 'dsec' },
+    h('h3', null, title, count(n)),
+    n || empty === null ? content : h('p', { class: 'hint' }, empty)
+  )
 }
 
+const NO_DELIVERABLES: Deliverables = { files: [], commits: [], links: [], git: false }
+
 function deliverablesView() {
-  if (!state.selectedKey) return timelineView()
-  const loaded = state.deliverables?.key === state.selectedKey ? state.deliverables.value : null
-  const d = loaded ?? { files: [], commits: [], links: [], git: false }
+  if (!state.workspace) return timelineView()
+  // A workspace with no agent session yet still has its screenshots folder: Shots and compare work without one.
+  const noSession = !state.selectedKey
+  const loaded = noSession
+    ? NO_DELIVERABLES
+    : state.deliverables?.key === state.selectedKey
+      ? state.deliverables.value
+      : null
+  const d = loaded ?? NO_DELIVERABLES
   const now = Date.now()
   const filters: { id: DeliverableFilter; label: string; n: number }[] = [
     { id: 'all', label: 'All', n: 0 },
@@ -1393,8 +1435,12 @@ function deliverablesView() {
     { id: 'files', label: 'Files', n: d.files.length },
     { id: 'commits', label: 'Commits', n: d.commits.length },
     { id: 'links', label: 'Links', n: d.links.length }
-  ]
-  const f = state.deliverableFilter
+  ].filter((x) => !noSession || x.id === 'all' || x.id === 'shots') as {
+    id: DeliverableFilter
+    label: string
+    n: number
+  }[]
+  const f = noSession && state.deliverableFilter !== 'shots' ? 'all' : state.deliverableFilter
   const files = [...d.files].sort((a, b) => Number(b.markdown) - Number(a.markdown) || b.at - a.at)
   return h(
     'div',
@@ -1408,6 +1454,7 @@ function deliverablesView() {
           {
             class: `chipbtn ${f === x.id ? 'on' : ''}`,
             'aria-pressed': String(f === x.id),
+            [FOCUS_ATTR]: `deliverables:${x.id}`,
             on: {
               click: () => {
                 state.deliverableFilter = x.id
@@ -1421,43 +1468,56 @@ function deliverablesView() {
       )
     ),
     !loaded ? h('p', { class: 'hint' }, 'Loading files, commits and links…') : null,
-    f === 'all' || f === 'shots' ? section('Shots', state.shotsTotal, shotsSection(), '') : null,
-    f === 'all' || f === 'files'
-      ? section(
-          'Files',
-          files.length,
-          h(
-            'div',
-            { class: 'dlist' },
-            files.map((x) => fileRow(x, now))
-          ),
-          'No workspace files written in this session.'
+    noSession
+      ? h(
+          'p',
+          { class: 'hint' },
+          'No agent session here yet: the files, commits and links of one show up once it runs.'
         )
       : null,
-    f === 'all' || f === 'commits'
-      ? section(
-          'Commits',
-          d.commits.length,
-          h(
-            'div',
-            { class: 'dlist' },
-            d.commits.map((x) => commitItem(x, now))
-          ),
-          d.git ? 'No commits while this session ran.' : 'This workspace is not a Git checkout.'
-        )
-      : null,
-    f === 'all' || f === 'links'
-      ? section(
-          'Links',
-          d.links.length,
-          h(
-            'div',
-            { class: 'dlist' },
-            d.links.map((x) => linkItem(x, now))
-          ),
-          'No links shared in this session.'
-        )
-      : null
+    f === 'all' || f === 'shots' ? section('Shots', state.shotsTotal, shotsSection(), null) : null,
+    noSession
+      ? null
+      : f === 'all' || f === 'files'
+        ? section(
+            'Files',
+            files.length,
+            h(
+              'div',
+              { class: 'dlist' },
+              files.map((x) => fileRow(x, now))
+            ),
+            'No workspace files written in this session.'
+          )
+        : null,
+    noSession
+      ? null
+      : f === 'all' || f === 'commits'
+        ? section(
+            'Commits',
+            d.commits.length,
+            h(
+              'div',
+              { class: 'dlist' },
+              d.commits.map((x) => commitItem(x, now))
+            ),
+            d.git ? 'No commits while this session ran.' : 'This workspace is not a Git checkout.'
+          )
+        : null,
+    noSession
+      ? null
+      : f === 'all' || f === 'links'
+        ? section(
+            'Links',
+            d.links.length,
+            h(
+              'div',
+              { class: 'dlist' },
+              d.links.map((x) => linkItem(x, now))
+            ),
+            'No links shared in this session.'
+          )
+        : null
   )
 }
 
@@ -1667,16 +1727,35 @@ function progressSheet() {
   )
 }
 
+/** What the person typed in the settings drawer and has not saved yet: kept when the drawer is built again. */
+const settingsDraft: { folder: string | null; every: string | null } = { folder: null, every: null }
+
+/**
+ * The settings drawer's content, built once per settings value: redraws for other reasons (agent
+ * events, toasts) keep the same nodes, so typing, focus and the text selection are never lost.
+ */
+let settingsNode: { source: Record<string, unknown>; el: HTMLElement } | null = null
+
 function settingsSheet() {
   const s = state.settings
   if (!s) return h('div', { class: 'empty' }, 'Loading the settings…')
+  if (settingsNode?.source === s) return settingsNode.el
   const enabled = s.summaryEnabled !== false
   const language = s.summaryLanguage === 'follow' ? 'follow' : 'ko'
-  const every = typeof s.summaryEveryPrompts === 'number' ? s.summaryEveryPrompts : 3
-  const folder = typeof s.screenshotsDir === 'string' ? s.screenshotsDir : '~/screenshots'
-  const folderInput = h('input', { type: 'text', class: 'input', value: folder, 'aria-label': 'Screenshots folder' })
-  const rule = screenshotRule(folder)
-  return h(
+  const saved = typeof s.summaryEveryPrompts === 'number' ? String(s.summaryEveryPrompts) : '3'
+  const every = settingsDraft.every ?? saved
+  const savedFolder = typeof s.screenshotsDir === 'string' ? s.screenshotsDir : '~/screenshots'
+  const folder = settingsDraft.folder ?? savedFolder
+  const folderInput = h('input', {
+    type: 'text',
+    class: 'input',
+    value: folder,
+    'aria-label': 'Screenshots folder',
+    [FOCUS_ATTR]: 'settings:folder',
+    on: { input: (e: Event) => (settingsDraft.folder = (e.target as HTMLInputElement).value) }
+  })
+  const rule = screenshotRule(savedFolder)
+  const el = h(
     'div',
     { class: 'settings' },
     h(
@@ -1717,8 +1796,10 @@ function settingsSheet() {
         class: 'input',
         min: '1',
         max: '20',
-        value: String(every),
+        value: every,
+        [FOCUS_ATTR]: 'settings:every',
         on: {
+          input: (e: Event) => (settingsDraft.every = (e.target as HTMLInputElement).value),
           change: (e: Event) => {
             const n = Math.round(Number((e.target as HTMLInputElement).value))
             if (n >= 1 && n <= 20) void saveSetting('summaryEveryPrompts', n)
@@ -1775,6 +1856,8 @@ function settingsSheet() {
       )
     )
   )
+  settingsNode = { source: s, el }
+  return el
 }
 
 function sheetTitle(sheet: Sheet): string {
@@ -1782,6 +1865,33 @@ function sheetTitle(sheet: Sheet): string {
   if (sheet.kind === 'attention') return sheet.which === 'question' ? 'Questions' : 'Stuck'
   if (sheet.kind === 'progress') return 'Checklist'
   return 'Settings'
+}
+
+/** The text field the person types in inside `root`, with its selection, to give back after a rebuild. */
+function typingIn(root: HTMLElement): { key: string; start: number | null; end: number | null } | null {
+  const el = document.activeElement
+  if (!(el instanceof HTMLInputElement) || !root.contains(el)) return null
+  const key = el.getAttribute(FOCUS_ATTR)
+  if (!key) return null
+  try {
+    return { key, start: el.selectionStart, end: el.selectionEnd }
+  } catch {
+    return { key, start: null, end: null }
+  }
+}
+
+function restoreTyping(root: HTMLElement, typing: ReturnType<typeof typingIn>) {
+  if (!typing) return
+  const el = [...root.querySelectorAll<HTMLInputElement>(`input[${FOCUS_ATTR}]`)].find(
+    (input) => input.getAttribute(FOCUS_ATTR) === typing.key
+  )
+  if (!el) return
+  el.focus({ preventScroll: true })
+  try {
+    if (typing.start !== null && typing.end !== null) el.setSelectionRange(typing.start, typing.end)
+  } catch {
+    // number fields have no selection
+  }
 }
 
 function drawSheet() {
@@ -1813,7 +1923,12 @@ function drawSheet() {
         : sheet.kind === 'progress'
           ? progressSheet()
           : settingsSheet()
-  sheetBody.replaceChildren(...(Array.isArray(content) ? content : [content]))
+  const nodes = Array.isArray(content) ? content : [content]
+  if (nodes.length !== sheetBody.childNodes.length || nodes.some((n, i) => sheetBody.childNodes[i] !== n)) {
+    const typing = typingIn(sheetBody)
+    sheetBody.replaceChildren(...nodes)
+    restoreTyping(sheetBody, typing)
+  }
   sheetBody.scrollTop = top
   sheetHost.setAttribute('aria-label', sheetTitle(sheet))
 }
@@ -1934,6 +2049,10 @@ export function start(): void {
   window.addEventListener('pagehide', (event) => {
     if (!event.persisted) stopClamps()
   })
+  // No event comes while an agent sits silent: look again now and then, so Stuck shows in time.
+  setInterval(() => {
+    if (state.view === 'session' && tickRefreshes(state.timeline?.session)) refreshSession()
+  }, ATTENTION_TICK_MS)
   void loadSessions()
   void loadActive()
 }

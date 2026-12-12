@@ -2,7 +2,17 @@ import { execFileSync } from 'node:child_process'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { gitLogArgs, isGitCheckout, parseGitLog, resolveGit, runGit, sessionCommits, type GitRunner } from './git.ts'
+import {
+  confirmsCheckout,
+  gitEnv,
+  gitLogArgs,
+  isGitCheckout,
+  parseGitLog,
+  resolveGit,
+  runGit,
+  sessionCommits,
+  type GitRunner
+} from './git.ts'
 import { link, sandbox, T0, write } from './test-fixtures.ts'
 
 const R = '\x1e'
@@ -142,6 +152,122 @@ test('git: real commits inside the session window only', async () => {
     )
     assert.match(commits[0]!.short, /^[0-9a-f]{7,}$/)
   } finally {
+    box.dispose()
+  }
+})
+
+test('git: the variables that point git at another repository, index or config never reach it', () => {
+  const env = gitEnv({
+    PATH: '/usr/bin',
+    HOME: '/home/u',
+    GIT_DIR: '/elsewhere/.git',
+    GIT_WORK_TREE: '/elsewhere',
+    GIT_COMMON_DIR: '/elsewhere/.git',
+    GIT_INDEX_FILE: '/tmp/index',
+    GIT_OBJECT_DIRECTORY: '/tmp/objects',
+    GIT_ALTERNATE_OBJECT_DIRECTORIES: '/tmp/alt',
+    GIT_CONFIG_PARAMETERS: "'core.fsmonitor=evil'",
+    GIT_CONFIG_COUNT: '1',
+    GIT_CONFIG_KEY_0: 'core.pager',
+    GIT_CONFIG_VALUE_0: 'evil',
+    GIT_CONFIG_GLOBAL: '/tmp/gitconfig',
+    GIT_CONFIG_SYSTEM: '/tmp/system',
+    GIT_EXEC_PATH: '/tmp/exec',
+    GIT_EXTERNAL_DIFF: 'evil',
+    git_dir: '/lower/case/too'
+  })
+  for (const key of Object.keys(env)) {
+    assert.ok(
+      !/^GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE|CONFIG_(PARAMETERS|COUNT|KEY|VALUE|GLOBAL|SYSTEM)$|EXEC_PATH|EXTERNAL_DIFF)/i.test(
+        key
+      ),
+      key
+    )
+  }
+  assert.equal(env.PATH, '/usr/bin')
+  assert.equal(env.HOME, '/home/u')
+  assert.equal(env.GIT_TERMINAL_PROMPT, '0')
+  assert.equal(env.GIT_CONFIG_NOSYSTEM, '1')
+})
+
+test('git: rev-parse must name the workspace itself, its own .git or a worktree that points back', () => {
+  const box = sandbox()
+  try {
+    const ws = join(box.root, 'ws')
+    mkdirSync(join(ws, '.git'), { recursive: true })
+    assert.equal(confirmsCheckout(`${ws}\n${join(ws, '.git')}\n`, ws), true)
+    assert.equal(confirmsCheckout(`${box.root}\n${join(box.root, '.git')}\n`, ws), false, 'a parent repository')
+    assert.equal(confirmsCheckout(`${ws}\n${join(box.root, 'elsewhere', '.git')}\n`, ws), false, 'another Git folder')
+    assert.equal(confirmsCheckout('', ws), false)
+    // A worktree: `.git` is a file naming an admin folder whose `gitdir` names this `.git` back.
+    const main = join(box.root, 'main')
+    const admin = join(main, '.git', 'worktrees', 'wt')
+    const wt = join(box.root, 'wt')
+    write(join(wt, '.git'), `gitdir: ${admin}\n`)
+    write(join(admin, 'gitdir'), `${join(wt, '.git')}\n`)
+    assert.equal(confirmsCheckout(`${wt}\n${admin}\n`, wt), true)
+    write(join(admin, 'gitdir'), `${join(box.root, 'someone-else', '.git')}\n`)
+    assert.equal(confirmsCheckout(`${wt}\n${admin}\n`, wt), false, 'an admin folder of another worktree')
+  } finally {
+    box.dispose()
+  }
+})
+
+test('git: a workspace whose git answers for another checkout lists no commits', async () => {
+  const box = sandbox()
+  try {
+    mkdirSync(join(box.root, '.git'))
+    const calls: string[][] = []
+    const runner: GitRunner = async (args) => {
+      calls.push([...args])
+      if (args.includes('rev-parse')) return `${join(box.root, '..')}\n${join(box.root, '..', '.git')}\n`
+      return ''
+    }
+    assert.deepEqual(await sessionCommits(box.root, T0, T0 + 1000, runner), { git: false, commits: [] })
+    assert.equal(calls.length, 1, 'git log never runs')
+  } finally {
+    box.dispose()
+  }
+})
+
+test('git: a real linked worktree lists its commits, and GIT_DIR in the worker environment is ignored', async () => {
+  if (!hasGit()) return
+  const box = sandbox()
+  const saved = process.env.GIT_DIR
+  try {
+    const env = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test',
+      GIT_AUTHOR_EMAIL: 'test@example.invalid',
+      GIT_COMMITTER_NAME: 'Test',
+      GIT_COMMITTER_EMAIL: 'test@example.invalid',
+      GIT_AUTHOR_DATE: `@${(T0 + 60_000) / 1000} +0000`,
+      GIT_COMMITTER_DATE: `@${(T0 + 60_000) / 1000} +0000`
+    }
+    const git = (cwd: string, args: string[]) => execFileSync(resolveGit(), args, { cwd, windowsHide: true, env })
+    const repo = join(box.root, 'repo')
+    const decoy = join(box.root, 'decoy')
+    for (const dir of [repo, decoy]) {
+      mkdirSync(dir, { recursive: true })
+      git(dir, ['init', '-q'])
+      git(dir, ['config', 'commit.gpgsign', 'false'])
+      write(join(dir, 'f.txt'), dir)
+      git(dir, ['add', '-A'])
+      git(dir, ['commit', '-q', '-m', dir === repo ? 'feat: in the repo' : 'decoy commit'])
+    }
+    const wt = join(box.root, 'wt')
+    git(repo, ['worktree', 'add', '-q', '-b', 'side', wt])
+    // Someone left GIT_DIR pointing at another repository: the worker's git must not follow it.
+    process.env.GIT_DIR = join(decoy, '.git')
+    const { git: isRepo, commits } = await sessionCommits(wt, T0, T0 + 600_000, runGit)
+    assert.equal(isRepo, true, 'a linked worktree is a checkout')
+    assert.deepEqual(
+      commits.map((c) => c.subject),
+      ['feat: in the repo']
+    )
+  } finally {
+    if (saved === undefined) delete process.env.GIT_DIR
+    else process.env.GIT_DIR = saved
     box.dispose()
   }
 })

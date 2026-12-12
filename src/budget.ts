@@ -33,6 +33,14 @@ export function fitItem<T>(value: T, budget: number): T {
 }
 
 /**
+ * The last check on a whole answer: `value` when its JSON fits `budget`, else a copy cut down to
+ * fit (`fitItem`). Each part of an answer has its own budget already; this holds whatever they add up to.
+ */
+export function within<T>(value: T, budget = ANSWER_BUDGET_BYTES): T {
+  return jsonBytes(value) <= budget ? value : fitItem(value, budget)
+}
+
+/**
  * The newest items of `items[0, before)` (oldest first) whose JSON fits `budget`, as a slice
  * `[start, before)`; `start` is the cursor for the page before it. At least one item, so paging
  * always moves; an item larger than the whole budget is cut down to fit (`fitItem`).

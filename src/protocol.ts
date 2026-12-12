@@ -34,6 +34,8 @@ export type Progress = {
   total: number
   /** 0–100, rounded. */
   percent: number
+  /** Steps per status over the whole checklist, even when `steps` holds only its first ones. */
+  counts?: Record<StepStatus, number>
   /** Epoch ms of the snapshot. */
   updatedAt: number
 }

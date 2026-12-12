@@ -1,7 +1,7 @@
 // The three parsers share one cleaning and activity layer: noise never reaches a Turn, and the
 // checklist, written files, open question and failures come out of synthetic transcripts.
 import { assert, test } from 'orca/testing'
-import { agyNoisyEntries, claudeNoisyEntries, codexNoisyEntries } from '../test-fixtures.ts'
+import { agyNoisyEntries, claudeNoisyEntries, codexNoisyEntries, sensitiveUrls, T0 } from '../test-fixtures.ts'
 import { parseAntigravityEntries } from './antigravity.ts'
 import { parseClaudeEntries } from './claude.ts'
 import { codexOutputOk, parseCodexEntries } from './codex.ts'
@@ -37,7 +37,8 @@ test('claude: TodoWrite progress, written files, the open AskUserQuestion and a 
     done: 1,
     total: 3,
     percent: 33,
-    updatedAt: parsed.progress!.updatedAt
+    updatedAt: parsed.progress!.updatedAt,
+    counts: { done: 1, in_progress: 1, blocked: 0, pending: 1 }
   })
   assert.deepEqual(
     parsed.files.map((f) => [f.path, f.kind]),
@@ -142,5 +143,179 @@ test('antigravity: USER_REQUEST and metadata unwrapped, notices and silent repli
   assert.deepEqual(
     parsed.openQuestion?.options.map((o) => o.label),
     ['Yes', 'No']
+  )
+})
+
+// ---- tool calls matched to their results by call id ----
+
+const claudeBase = { cwd: '/w/app', sessionId: 'c1', isSidechain: false, userType: 'external' }
+const claudeUser = (m: number, content: unknown, extra: Record<string, unknown> = {}) => ({
+  ...claudeBase,
+  ...extra,
+  type: 'user',
+  timestamp: new Date(T0 + m * 60_000).toISOString(),
+  message: { role: 'user', content }
+})
+const claudeAssistant = (m: number, content: unknown[]) => ({
+  ...claudeBase,
+  type: 'assistant',
+  timestamp: new Date(T0 + m * 60_000).toISOString(),
+  message: { role: 'assistant', content }
+})
+const result = (id: string, content: unknown, isError = false) => ({
+  type: 'tool_result',
+  tool_use_id: id,
+  content,
+  ...(isError ? { is_error: true } : {})
+})
+
+test('claude: a write whose result failed lists no file; one still running lists none yet', () => {
+  const parsed = parseClaudeEntries(
+    [
+      claudeUser(0, 'Write the docs'),
+      claudeAssistant(1, [
+        { type: 'tool_use', id: 'w1', name: 'Write', input: { file_path: '/w/app/ok.md', content: '#' } },
+        { type: 'tool_use', id: 'w2', name: 'Write', input: { file_path: '/w/app/denied.md', content: '#' } },
+        { type: 'tool_use', id: 'w3', name: 'Edit', input: { file_path: '/w/app/pending.md' } }
+      ]),
+      claudeUser(2, [result('w2', 'Permission denied', true), result('w1', 'File created')])
+    ] as Record<string, unknown>[],
+    'c1'
+  )
+  assert.deepEqual(
+    parsed.files.map((f) => f.path),
+    ['/w/app/ok.md']
+  )
+  assert.deepEqual(parsed.turns.find((t) => t.role === 'assistant')?.files, ['/w/app/ok.md'])
+})
+
+test('claude: only the question call’s own result answers it; another tool’s result leaves it open', () => {
+  const ask = {
+    type: 'tool_use',
+    id: 'q1',
+    name: 'AskUserQuestion',
+    input: { questions: [{ question: 'Ship today?', options: [{ label: 'Yes' }, { label: 'No' }] }] }
+  }
+  const entries = [
+    claudeUser(0, 'Plan the release'),
+    claudeAssistant(1, [ask, { type: 'tool_use', id: 'r1', name: 'Read', input: { file_path: '/w/app/a.ts' } }]),
+    claudeUser(2, [result('r1', 'export {}')])
+  ]
+  const open = parseClaudeEntries(entries as Record<string, unknown>[], 'c1')
+  assert.equal(open.openQuestion?.question, 'Ship today?', 'the Read result answers nothing')
+  const answered = parseClaudeEntries(
+    [...entries, claudeUser(3, [result('q1', 'User answered: Yes')])] as Record<string, unknown>[],
+    'c1'
+  )
+  assert.equal(answered.openQuestion, null)
+})
+
+test('claude: TaskCreate takes the id its result reports; a failed TaskCreate adds no step', () => {
+  const parsed = parseClaudeEntries(
+    [
+      claudeUser(0, 'Track the work'),
+      claudeAssistant(1, [
+        { type: 'tool_use', id: 'k1', name: 'TaskCreate', input: { subject: 'Write the parser' } },
+        { type: 'tool_use', id: 'k2', name: 'TaskCreate', input: { subject: 'Never made' } },
+        { type: 'tool_use', id: 'k3', name: 'TaskCreate', input: { subject: 'Draw the bar' } }
+      ]),
+      claudeUser(2, [result('k1', 'Task #7 created successfully: Write the parser')]),
+      claudeUser(2, [result('k2', 'Error: task list is full', true)]),
+      claudeUser(2, [result('k3', 'ok')], { toolUseResult: { task: { id: '12', subject: 'Draw the bar' } } }),
+      claudeAssistant(3, [
+        { type: 'tool_use', id: 'u1', name: 'TaskUpdate', input: { taskId: '7', status: 'completed' } },
+        { type: 'tool_use', id: 'u2', name: 'TaskUpdate', input: { taskId: '12', status: 'in_progress' } },
+        // A count-based guess would name the second task "2": that id is no task here.
+        { type: 'tool_use', id: 'u3', name: 'TaskUpdate', input: { taskId: '2', status: 'completed' } }
+      ])
+    ] as Record<string, unknown>[],
+    'c1'
+  )
+  assert.deepEqual(parsed.progress?.steps, [
+    { text: 'Write the parser', status: 'done' },
+    { text: 'Draw the bar', status: 'in_progress' }
+  ])
+})
+
+test('codex: a patch whose call failed or a declined FileChange lists no file', () => {
+  const at = (m: number) => new Date(T0 + m * 60_000).toISOString()
+  const item = (m: number, payload: Record<string, unknown>) => ({ timestamp: at(m), type: 'response_item', payload })
+  const parsed = parseCodexEntries(
+    [
+      { timestamp: at(0), type: 'session_meta', payload: { id: 'x1', cwd: '/w/app' } },
+      item(1, {
+        type: 'custom_tool_call',
+        name: 'apply_patch',
+        call_id: 'p1',
+        input: '*** Begin Patch\n*** Add File: good.ts\n+x\n*** End Patch'
+      }),
+      item(1, {
+        type: 'custom_tool_call',
+        name: 'apply_patch',
+        call_id: 'p2',
+        input: '*** Begin Patch\n*** Add File: bad.ts\n+x\n*** End Patch'
+      }),
+      item(2, { type: 'custom_tool_call_output', call_id: 'p2', output: 'Exit code: 1\npatch rejected' }),
+      item(2, { type: 'custom_tool_call_output', call_id: 'p1', output: 'Exit code: 0\nDone' }),
+      {
+        timestamp: at(3),
+        type: 'event_msg',
+        payload: {
+          type: 'item_completed',
+          item: { type: 'FileChange', id: 'fc1', status: 'declined', changes: { 'declined.ts': { type: 'add' } } }
+        }
+      }
+    ] as Record<string, unknown>[],
+    'x1'
+  )
+  assert.deepEqual(
+    parsed.files.map((f) => f.path),
+    ['good.ts']
+  )
+})
+
+test('antigravity: a write the next step reports failed lists no file', () => {
+  const step = (i: number, extra: Record<string, unknown>) => ({
+    step_index: i,
+    source: 'MODEL',
+    status: 'DONE',
+    created_at: new Date(T0 + i * 60_000).toISOString(),
+    ...extra
+  })
+  const parsed = parseAntigravityEntries(
+    [
+      step(0, { source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Write two files' }),
+      step(1, {
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          { name: 'write_to_file', args: { TargetFile: '/w/app/first.md' } },
+          { name: 'write_to_file', args: { TargetFile: '/w/app/second.md' } }
+        ]
+      }),
+      step(2, { type: 'CODE_ACTION', status: 'DONE' }),
+      step(3, { type: 'CODE_ACTION', status: 'ERROR' })
+    ] as Record<string, unknown>[],
+    'g1',
+    { workspaces: ['/w/app'] }
+  )
+  assert.deepEqual(
+    parsed.files.map((f) => f.path),
+    ['/w/app/first.md']
+  )
+})
+
+test('links: a URL with a secret in it (token, user:password, signature) is never listed', () => {
+  const parsed = parseClaudeEntries(
+    [
+      claudeUser(
+        0,
+        `See https://example.com/docs and ${sensitiveUrls.query} and ${sensitiveUrls.userinfo} and ${sensitiveUrls.fragment} and ${sensitiveUrls.signature}`
+      )
+    ] as Record<string, unknown>[],
+    'c1'
+  )
+  assert.deepEqual(
+    parsed.links.map((l) => l.url),
+    ['https://example.com/docs']
   )
 })

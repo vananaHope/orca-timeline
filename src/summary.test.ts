@@ -1,9 +1,9 @@
 import { assert, test } from 'orca/testing'
 import type { ParsedTranscript } from './parsers/builder.ts'
 import type { Turn } from './protocol.ts'
-import { buildExcerpt, redact } from './redact.ts'
+import { buildExcerpt, isSensitiveUrl, redact } from './redact.ts'
 import { jsonBytes } from './budget.ts'
-import { fakeSecrets as fake, unsplit } from './test-fixtures.ts'
+import { fakeSecrets as fake, sensitiveUrls, unsplit } from './test-fixtures.ts'
 import {
   buildCard,
   buildPrompt,
@@ -412,4 +412,62 @@ test('card: every part is capped and the whole card stays under its byte budget'
   )
   assert.ok(!card.links.some((l) => l.url.includes(huge)))
   assert.ok(card.links.length > 0, 'what fits stays')
+})
+
+test('links: a URL holding a secret is sensitive; a plain one, or one with harmless parameters, is not', () => {
+  for (const url of Object.values(sensitiveUrls)) assert.equal(isSensitiveUrl(url), true, url)
+  assert.equal(isSensitiveUrl(`https://example.com/x?q=${fake.githubToken()}`), true, 'a token-shaped value')
+  for (const url of [
+    'https://example.com/docs',
+    'https://github.com/a/b/pull/3?w=1',
+    'https://example.com/search?q=token+rotation&page=2',
+    'https://example.com/post?author=kim#comments'
+  ])
+    assert.equal(isSensitiveUrl(url), false, url)
+})
+
+test('card: secret links are left out and the title, summary and steps are masked', () => {
+  const source = parsed(2)
+  source.links = [
+    { label: 'plain', url: 'https://example.com/ok', timestamp: 2 },
+    { label: 'callback', url: sensitiveUrls.query, timestamp: 1 },
+    { label: 'repo', url: sensitiveUrls.userinfo, timestamp: 0 }
+  ]
+  source.progress = {
+    steps: [{ text: `Rotate ${fake.githubToken()}`, status: 'pending' }],
+    done: 0,
+    total: 1,
+    percent: 0,
+    updatedAt: 1
+  }
+  const card = buildCard(
+    { key: 'claude:s', title: `Deploy with ${fake.anthropic}`, parsed: source },
+    {
+      goal: `Use ${fake.githubPat}`,
+      status: 'ok',
+      nextStep: null,
+      generatedAt: 1,
+      promptCount: 2,
+      lastPromptAt: null,
+      language: 'ko'
+    },
+    { pending: false, notice: null }
+  )
+  assert.deepEqual(
+    card.links.map((l) => l.url),
+    ['https://example.com/ok']
+  )
+  const text = JSON.stringify(card)
+  for (const secret of [fake.anthropic, fake.githubPat, fake.githubToken(), fake.urlPassword])
+    assert.ok(!text.includes(secret), 'no secret in the card')
+})
+
+test('card: a huge key and title still give a card within its budget, key kept short', () => {
+  const card = buildCard(
+    { key: `claude:${'k'.repeat(400_000)}`, title: '漢'.repeat(400_000), parsed: parsed(3) },
+    null,
+    { pending: false, notice: 'n'.repeat(400_000) }
+  )
+  assert.ok(jsonBytes(card) <= CARD_BUDGET_BYTES)
+  assert.ok(card.key.length <= 256)
 })

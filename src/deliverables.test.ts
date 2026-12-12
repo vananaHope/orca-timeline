@@ -1,8 +1,8 @@
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, renameSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import { ACTIVE_GAP_MS, type ParsedTranscript } from './parsers/builder.ts'
-import { attentionFor, sessionStats, STUCK_IDLE_MS, workspaceFiles } from './deliverables.ts'
+import { attentionFor, sessionStats, STUCK_IDLE_MS, workspaceFileIdentity, workspaceFiles } from './deliverables.ts'
 import type { SessionInfo } from './protocol.ts'
 import { link, sandbox, T0, write } from './test-fixtures.ts'
 
@@ -174,4 +174,38 @@ test('stats: counts at once, without Haiku', () => {
     activeMs: 2 * ACTIVE_GAP_MS
   })
   assert.deepEqual(sessionStats(null, { files: 0, commits: 0, shots: 0 }).turnCount, 0)
+})
+
+test('files: a file is known by its identity; a swap, a link on the way or a path out of the workspace gives none', () => {
+  const box = sandbox()
+  try {
+    const ws = join(box.root, 'ws')
+    const file = write(join(ws, 'docs', 'a.md'), '# a')
+    const first = workspaceFileIdentity(ws, 'docs/a.md')
+    assert.ok(first, 'a plain file inside the workspace')
+    assert.equal(workspaceFileIdentity(ws, 'docs/a.md'), first, 'the same file, the same identity')
+    // Swapped for another file of the same name: a new identity.
+    const other = write(join(box.root, 'other.md'), '# other')
+    rmSync(file)
+    renameSync(other, file)
+    const swapped = workspaceFileIdentity(ws, 'docs/a.md')
+    assert.ok(swapped && swapped !== first, 'a replaced file is another file')
+    for (const bad of [
+      '../other.md',
+      '/etc/passwd',
+      'C:\\Windows\\win.ini',
+      'docs',
+      '',
+      'node_modules/x.js',
+      '.git/config'
+    ])
+      assert.equal(workspaceFileIdentity(ws, bad), null, bad)
+    // A folder on the way that is a link (a junction on Windows) to somewhere else.
+    const outside = join(box.root, 'outside')
+    write(join(outside, 'b.md'), '# b')
+    if (link(outside, join(ws, 'linked'), 'dir')) assert.equal(workspaceFileIdentity(ws, 'linked/b.md'), null)
+    assert.equal(workspaceFileIdentity(null, 'docs/a.md'), null)
+  } finally {
+    box.dispose()
+  }
 })

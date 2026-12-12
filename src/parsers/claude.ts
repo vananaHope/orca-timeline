@@ -51,11 +51,15 @@ export function parseClaudeEntries(entries: readonly Record<string, unknown>[], 
       }
       if (!Array.isArray(content)) continue
       const texts: string[] = []
+      const results = content.filter((block) => asRecord(block)?.type === 'tool_result').length
       for (const block of content) {
         const record = asRecord(block)
         if (!record) continue
         if (record.type === 'tool_result') {
-          builder.toolResult(at, record.is_error !== true)
+          // `toolUseResult` describes the entry's one result; with several it names none of them for sure.
+          const output =
+            results === 1 && entry.toolUseResult !== undefined ? [entry.toolUseResult, record.content] : record.content
+          builder.toolResult(at, record.is_error !== true, { callId: asString(record.tool_use_id), output })
           builder.toolText(jsonText(record.content), at)
         } else if (record.type === 'text') texts.push(asString(record.text) ?? '')
       }
@@ -74,7 +78,12 @@ export function parseClaudeEntries(entries: readonly Record<string, unknown>[], 
       if (record.type === 'text') builder.assistantText(asString(record.text) ?? '', at)
       else if (record.type === 'tool_use') {
         const name = asString(record.name) ?? 'tool'
-        builder.tool(name, at, { asks: ASK_TOOLS.has(name), waits: WAIT_TOOLS.has(name), input: record.input })
+        builder.tool(name, at, {
+          asks: ASK_TOOLS.has(name),
+          waits: WAIT_TOOLS.has(name),
+          input: record.input,
+          callId: asString(record.id)
+        })
         builder.toolText(jsonText(record.input), at)
       }
     }

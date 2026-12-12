@@ -56,3 +56,11 @@ test('clean: agent mail folds to its kind, sender, subject and first line', () =
   ])
   assert.ok(!/Payload|To give this worker|Agent mail\.|────/.test(two), 'no boilerplate left')
 })
+
+test('clean: mail boilerplate goes only inside agent mail; a person may write [Payload: v2]', () => {
+  assert.equal(cleanMessage('Bump the schema to [Payload: v2] please'), 'Bump the schema to [Payload: v2] please')
+  assert.equal(cleanMessage('Tell me about [Agent mail. formats]'), 'Tell me about [Agent mail. formats]')
+  const mail = compressAgentMail(noisy.workerDone)
+  assert.ok(!/Payload|To give this worker|Agent mail/.test(mail), mail)
+  assert.equal(cleanMessage('[Orca: rules reloaded] Fix the bug'), 'Fix the bug')
+})

@@ -73,6 +73,30 @@ export function redact(text: string): string {
   return out
 }
 
+/** Query and fragment parameter names that carry a secret in a URL: `?token=`, `&sig=`, `#access_token=`. */
+const SENSITIVE_PARAM_RE =
+  /(passw(?:or)?d|passphrase|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|credential|cookie|auth(?!or)|session|signature|^sig$|^code$|^key$|^jwt$|^otp$|^ticket$|^nonce$)/i
+
+/**
+ * True when a URL holds a secret: user info (`https://user:pass@host`), a parameter named after a
+ * secret (`?token=`, `&X-Amz-Signature=`, `#access_token=`), or anything `redact` would mask. Such
+ * links are never listed nor copied: a link cannot be shown with part of it masked and still work.
+ */
+export function isSensitiveUrl(url: string): boolean {
+  if (redact(url) !== url) return true
+  let parsed: URL
+  try {
+    parsed = new URL(url)
+  } catch {
+    return true
+  }
+  if (parsed.username || parsed.password) return true
+  const params = [...parsed.searchParams.keys()]
+  const hash = parsed.hash.replace(/^#!?\/?/, '')
+  if (hash.includes('=')) params.push(...new URLSearchParams(hash.replace(/^[^?]*\?/, '')).keys())
+  return params.some((name) => SENSITIVE_PARAM_RE.test(name))
+}
+
 function clip(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text
 }

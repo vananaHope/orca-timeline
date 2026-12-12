@@ -1,7 +1,7 @@
 // The plugin's worker: answers the Timeline panel and the compare editor, watches agent tool calls
 // for screenshots, and runs Claude Haiku summaries on demand.
 import type { OrcaWorkerApi } from 'orca/worker'
-import { ANSWER_BUDGET_BYTES, fitItem, pageBackward, pageForward } from './budget.ts'
+import { ANSWER_BUDGET_BYTES, fitItem, pageBackward, pageForward, within } from './budget.ts'
 import {
   buildDescriptor,
   newCompareToken,
@@ -10,7 +10,7 @@ import {
   writeCompareFile,
   type OwnedCompareFile
 } from './compare.ts'
-import { attentionFor, sessionStats, workspaceFiles } from './deliverables.ts'
+import { attentionFor, sessionStats, workspaceFileIdentity, workspaceFiles } from './deliverables.ts'
 import { runClaude, type ClaudeRunner } from './exec.ts'
 import { findImagePaths } from './extract.ts'
 import { runGit, sessionCommits, type GitRunner } from './git.ts'
@@ -29,7 +29,7 @@ import type {
   Shot,
   TimelineData
 } from './protocol.ts'
-import { SessionTracker, type FocusedWorkspace } from './sessions.ts'
+import { isSessionKey, SessionTracker, sessionTitle, type FocusedWorkspace } from './sessions.ts'
 import {
   collectDetectedShots,
   collectFolderShots,
@@ -40,6 +40,7 @@ import {
   type DetectedImage
 } from './shots.ts'
 import { statusBarState } from './statusbar.ts'
+import { isSensitiveUrl } from './redact.ts'
 import { MAX_CARD_URL_CHARS, readSummarySettings, SummaryEngine, type CachedSummary } from './summary.ts'
 
 export type WorkerDeps = {
@@ -85,6 +86,11 @@ function workspaceKeys(focused: FocusedWorkspace, platform: NodeJS.Platform): st
     focused.ref.path ? `path:${normalizePath(focused.ref.path, platform)}` : null
   ]
   return [...new Set(keys.filter((k): k is string => Boolean(k)))]
+}
+
+/** One focus snapshot's identity: the same workspace has the focus when two snapshots give the same key. */
+function focusKey(focused: FocusedWorkspace): string {
+  return JSON.stringify([focused.ref.id, focused.contextId, focused.ref.path])
 }
 
 type CompareRecord = { before: CompareSide; after: CompareSide; workspaces: string[] }
@@ -187,13 +193,14 @@ export function createWorker(deps: WorkerDeps) {
     }
 
     const notInWorkspace = () => hostError('not_found', 'That session is not in the focused workspace')
+    const notOneOfItsFiles = () => hostError('not_permitted', 'That file is not one this session wrote')
 
     /**
      * One focus snapshot per request: the session check and every shot id the request gives out
      * use the same workspace, even when the focus moves while the request runs.
      */
     const focusedSession = async (key: unknown): Promise<{ focused: FocusedWorkspace; key: string } | null> => {
-      if (typeof key !== 'string') return null
+      if (!isSessionKey(key)) return null
       const focused = await tracker.focusedWorkspace()
       if (!focused || !(await tracker.belongsToFocused(key, focused))) return null
       return { focused, key }
@@ -324,7 +331,7 @@ export function createWorker(deps: WorkerDeps) {
       }
     }
 
-    orca.panels.handle('sessions.list', () => tracker.listSessions())
+    orca.panels.handle('sessions.list', async () => within(await tracker.listSessions()))
 
     orca.panels.handle('session.timeline', async ({ key: asked, before }): Promise<TimelineData> => {
       const session = await focusedSession(asked)
@@ -375,7 +382,7 @@ export function createWorker(deps: WorkerDeps) {
           TIMELINE_EXTRAS_BUDGET_BYTES
         )
       }
-      return {
+      return within({
         session: info,
         turns,
         shots,
@@ -385,7 +392,7 @@ export function createWorker(deps: WorkerDeps) {
         totalTurns: all.length,
         truncated: parsed?.truncated ?? false,
         window: parsed?.tailStart ?? 0
-      }
+      })
     })
 
     orca.panels.handle('session.summary', async ({ key: asked, force, allowSummarize }) => {
@@ -394,7 +401,7 @@ export function createWorker(deps: WorkerDeps) {
       const { key, focused } = session
       const info = tracker.info(key)
       const parsed = tracker.transcript(key)
-      const title = parsed?.title ?? info?.title ?? key
+      const title = sessionTitle(parsed?.title ?? info?.title ?? key)
       const found = await sessionExtras(focused, key)
       const stats = sessionStats(parsed, {
         files: found.files.length,
@@ -412,29 +419,45 @@ export function createWorker(deps: WorkerDeps) {
       if (!session) throw notInWorkspace()
       const found = await sessionExtras(session.focused, session.key)
       const links: LinkRef[] = (tracker.transcript(session.key)?.links ?? []).filter(
-        (l) => typeof l.url === 'string' && l.url.length <= MAX_CARD_URL_CHARS
+        (l) => typeof l.url === 'string' && l.url.length <= MAX_CARD_URL_CHARS && !isSensitiveUrl(l.url)
       )
       return fitItem({ files: found.files, commits: found.commits, links, git: found.git }, DELIVERABLES_BUDGET_BYTES)
     })
 
     orca.panels.handle('file.open', async ({ key: asked, path }) => {
+      if (typeof path !== 'string' || !path || path.length > 4096) throw notOneOfItsFiles()
       const session = await focusedSession(asked)
       if (!session) throw notInWorkspace()
-      const { focused } = session
-      // Only a file this session's deliverables list names, in the focused workspace: the frame cannot name any other.
-      const found = await sessionExtras(focused, session.key)
-      const file = typeof path === 'string' ? found.files.find((f) => f.path === path) : undefined
-      if (!file || !focused.ref.id) throw hostError('not_permitted', 'That file is not one this session wrote')
+      const { focused, key } = session
+      /**
+       * Checked again right before each `editor.open`, never from a cache: the same workspace still
+       * has the focus, the session still belongs to it, its transcript still names the file, and
+       * the file is still the plain file inside the workspace it was (no link swapped in since).
+       */
+      const verify = async (identity: string | null): Promise<string> => {
+        const now = await tracker.focusedWorkspace()
+        if (!now || focusKey(now) !== focusKey(focused) || !(await tracker.belongsToFocused(key, now))) {
+          throw notInWorkspace()
+        }
+        const files = workspaceFiles(tracker.transcript(key)?.files ?? [], now.ref.path, deps.env.platform)
+        if (!files.some((f) => f.path === path)) throw notOneOfItsFiles()
+        const current = workspaceFileIdentity(now.ref.path, path, deps.env.platform)
+        if (!current || (identity !== null && current !== identity)) throw notOneOfItsFiles()
+        return current
+      }
+      if (!focused.ref.id) throw notOneOfItsFiles()
+      const identity = await verify(null)
       try {
-        await orca.host.call('editor.open', { workspaceId: focused.ref.id, path: file.path })
+        await orca.host.call('editor.open', { workspaceId: focused.ref.id, path })
       } catch (error) {
         if (!focused.contextId || focused.contextId === focused.ref.id) throw error
-        await orca.host.call('editor.open', { workspaceId: focused.contextId, path: file.path })
+        await verify(identity)
+        await orca.host.call('editor.open', { workspaceId: focused.contextId, path })
       }
       return { opened: true }
     })
 
-    orca.panels.handle('active.list', async () => ({ workspaces: await tracker.activeWorkspaces() }))
+    orca.panels.handle('active.list', async () => within({ workspaces: await tracker.activeWorkspaces() }))
 
     orca.panels.handle('active.jump', async ({ workspaceId, terminalId }) => {
       if (terminalId) {
@@ -452,7 +475,7 @@ export function createWorker(deps: WorkerDeps) {
     orca.panels.handle('shots.list', async ({ key, cursor }) => {
       // A session of another workspace adds nothing: only this workspace's shots are listed.
       const focused = await tracker.focusedWorkspace()
-      const sessionKey = typeof key === 'string' && (await tracker.belongsToFocused(key, focused)) ? key : null
+      const sessionKey = isSessionKey(key) && (await tracker.belongsToFocused(key, focused)) ? key : null
       const { shots, folder } = await workspaceShots(focused, sessionKey)
       const { page, next } = pageForward(
         shots,
@@ -624,7 +647,7 @@ export function createWorker(deps: WorkerDeps) {
       const info = tracker.info(selectedKey)
       const parsed = tracker.transcript(selectedKey)
       const card = await engine.card(
-        { key: selectedKey, title: parsed?.title ?? info?.title ?? selectedKey, parsed },
+        { key: selectedKey, title: sessionTitle(parsed?.title ?? info?.title ?? selectedKey), parsed },
         readSummarySettings(await settings()),
         { force: true }
       )

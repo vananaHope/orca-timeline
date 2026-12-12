@@ -1,5 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { ActiveWorkspace, InfoCard, Progress } from '../protocol'
+import { fakeSecrets, sensitiveUrls } from '../test-fixtures'
 import {
   agentStrip,
   cardMarkdown,
@@ -159,4 +160,82 @@ test('view: a recommended option drops its "(Recommended)" marker; others keep t
     optionLabel({ label: 'Blue (Recommended)', description: null, recommended: false }),
     'Blue (Recommended)'
   )
+})
+
+test('progress bar: a checklist longer than its carried steps is drawn from its full counts', () => {
+  const long: Progress = {
+    steps: Array.from({ length: 60 }, (_, i) => ({ text: `s${i}`, status: 'done' as const })),
+    done: 70,
+    total: 100,
+    percent: 70,
+    updatedAt: 1,
+    counts: { done: 70, in_progress: 10, blocked: 0, pending: 20 }
+  }
+  assert.deepEqual(
+    progressSegments(long).map((s) => [s.status, s.count, s.percent]),
+    [
+      ['done', 70, 70],
+      ['in_progress', 10, 10],
+      ['pending', 20, 20]
+    ]
+  )
+})
+
+test('card Markdown: secrets in the title, summary and steps are masked; secret links left out', () => {
+  const token = fakeSecrets.githubToken()
+  const card: InfoCard = {
+    key: 'claude:s',
+    title: `Deploy ${token}`,
+    goal: `Use ${fakeSecrets.anthropic}`,
+    status: null,
+    nextStep: null,
+    links: [
+      { label: 'ok', url: 'https://example.com/ok', timestamp: 1 },
+      { label: 'cb', url: sensitiveUrls.query, timestamp: 1 },
+      { label: 'repo', url: sensitiveUrls.userinfo, timestamp: 1 }
+    ],
+    stats: { turnCount: 1, fileCount: 0, commitCount: 0, shotCount: 0, activeMs: 0 },
+    progress: null,
+    recent: [],
+    engine: 'haiku',
+    generatedAt: 1,
+    userPromptCount: 1,
+    pending: false,
+    notice: null
+  }
+  const steps: Progress = {
+    steps: [{ text: `Rotate ${fakeSecrets.githubPat}`, status: 'pending' }],
+    done: 0,
+    total: 1,
+    percent: 0,
+    updatedAt: 1
+  }
+  const md = cardMarkdown(card, card.stats, steps)
+  for (const secret of [
+    token,
+    fakeSecrets.anthropic,
+    fakeSecrets.githubPat,
+    sensitiveUrls.query,
+    sensitiveUrls.userinfo
+  ])
+    assert.ok(!md.includes(secret), 'nothing secret is copied')
+  assert.ok(md.includes('https://example.com/ok'))
+})
+
+test('sheets: those of a session close when another takes its place; the settings drawer stays', () => {
+  const stack = new SheetStack<{ kind: string }, number>()
+  stack.open({ kind: 'settings' }, 10, 'open:settings')
+  stack.open({ kind: 'turn' }, 20, 'turn:1')
+  stack.open({ kind: 'attention' }, 30, 'open:question')
+  assert.equal(
+    stack.some((s) => s.kind !== 'settings'),
+    true
+  )
+  stack.drop((s) => s.kind !== 'settings')
+  assert.deepEqual(stack.current, { kind: 'settings' })
+  assert.equal(
+    stack.some((s) => s.kind !== 'settings'),
+    false
+  )
+  assert.deepEqual(stack.back()?.position, 10, 'closing the drawer still gives the panel its place back')
 })

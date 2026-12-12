@@ -3,10 +3,13 @@ import type { Shot, TimelineData, Turn } from '../protocol'
 import { ago, dayLabel, duration } from '../ui/format'
 import { clampPercent, keyStep } from '../ui/slider'
 import {
+  ATTENTION_TICK_MS,
   canSummarize,
   isFrameVisible,
   loadSessionParts,
   PairLoadGate,
+  refreshesQuietly,
+  tickRefreshes,
   TimelineRefreshGate,
   type PanelView
 } from './refresh'
@@ -281,4 +284,20 @@ test('timeline: commits show in place; filters keep questions, shots, files or c
   assert.equal(filterCount(turns, [shot], commits, 'shots'), 1)
   assert.equal(filterCount(turns, [shot], commits, 'files'), 1)
   assert.equal(filterCount(turns, [shot], commits, 'commits'), 1)
+})
+
+test('refresh: Deliverables still reloads the timeline (Questions, Stuck); the summary waits for Timeline', () => {
+  const deliverables: PanelView = { visible: true, view: 'session', tab: 'deliverables' }
+  assert.equal(refreshesQuietly(deliverables), true)
+  assert.equal(canSummarize(deliverables), false, 'no Haiku run from Deliverables')
+  assert.equal(refreshesQuietly({ ...deliverables, visible: false }), false, 'a hidden panel waits')
+  assert.equal(refreshesQuietly({ ...deliverables, tab: 'timeline' }), false, 'the Timeline loads through the gate')
+  assert.equal(refreshesQuietly({ ...deliverables, view: 'active' }), false)
+})
+
+test('refresh: a running session is looked at again every minute so Stuck shows in time; others are not', () => {
+  assert.ok(ATTENTION_TICK_MS <= 60_000)
+  assert.equal(tickRefreshes({ running: true }), true)
+  assert.equal(tickRefreshes({ running: false }), false)
+  assert.equal(tickRefreshes(null), false)
 })

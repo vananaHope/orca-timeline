@@ -9,6 +9,7 @@ import type {
   StepStatus,
   WorkspaceRef
 } from '../protocol'
+import { isSensitiveUrl, redact } from '../redact'
 import { duration } from '../ui/format'
 
 function plural(n: number, one: string, many = `${one}s`): string {
@@ -29,12 +30,20 @@ export type ProgressSegment = { status: StepStatus; count: number; percent: numb
 /** The order the bar draws its parts in: done, then in progress, blocked and waiting. */
 const SEGMENT_ORDER: StepStatus[] = ['done', 'in_progress', 'blocked', 'pending']
 
-/** The coloured parts of the progress bar, in drawing order, without empty ones. */
+/**
+ * The coloured parts of the progress bar, in drawing order, without empty ones: from the whole
+ * checklist's counts, so a list longer than the steps carried still draws every step.
+ */
 export function progressSegments(progress: Progress | null | undefined): ProgressSegment[] {
   if (!progress?.total) return []
+  const counted = progress.counts
+  const countOf = (status: StepStatus) =>
+    counted ? counted[status] : progress.steps.filter((s) => s.status === status).length
+  const total = counted ? SEGMENT_ORDER.reduce((n, status) => n + counted[status], 0) : progress.steps.length
+  if (!total) return []
   return SEGMENT_ORDER.map((status) => {
-    const count = progress.steps.filter((s) => s.status === status).length
-    return { status, count, percent: (count / progress.steps.length) * 100 }
+    const count = countOf(status)
+    return { status, count, percent: (count / total) * 100 }
   }).filter((s) => s.count > 0)
 }
 
@@ -45,24 +54,27 @@ export function progressLabel(progress: Progress): string {
 
 const STEP_MARK: Record<StepStatus, string> = { done: 'x', in_progress: '~', blocked: '!', pending: ' ' }
 
-/** The Info Card as Markdown for the clipboard: summary, counts, checklist and links. */
+/** The Info Card as Markdown for the clipboard: summary, counts, checklist and links, secrets masked. */
 export function cardMarkdown(card: InfoCard, stats: SessionStats | null, progress: Progress | null): string {
-  const lines = [`## ${card.title || 'Session'}`, '']
-  if (card.goal) lines.push(`**Goal:** ${card.goal}`)
-  if (card.status) lines.push(`**Status:** ${card.status}`)
-  if (card.nextStep) lines.push(`**Next:** ${card.nextStep}`)
+  const safe = (text: string) => redact(text).replace(/\s*\n\s*/g, ' ')
+  const lines = [`## ${safe(card.title) || 'Session'}`, '']
+  if (card.goal) lines.push(`**Goal:** ${safe(card.goal)}`)
+  if (card.status) lines.push(`**Status:** ${safe(card.status)}`)
+  if (card.nextStep) lines.push(`**Next:** ${safe(card.nextStep)}`)
   if (!card.goal && card.recent.length) {
-    for (const r of card.recent) lines.push(`- **${r.role === 'user' ? 'You' : 'Agent'}:** ${r.text}`)
+    for (const r of card.recent) lines.push(`- **${r.role === 'user' ? 'You' : 'Agent'}:** ${safe(r.text)}`)
   }
   const counts = statsLine(stats)
   if (counts) lines.push('', counts)
   if (progress?.total) {
     lines.push('', `**Progress:** ${progressLabel(progress)} (${progress.percent}%)`)
-    for (const step of progress.steps) lines.push(`- [${STEP_MARK[step.status]}] ${step.text}`)
+    for (const step of progress.steps) lines.push(`- [${STEP_MARK[step.status]}] ${safe(step.text)}`)
   }
-  if (card.links.length) {
+  // A link with a secret in it is left out, not masked: a masked link is a broken one.
+  const links = card.links.filter((link) => !isSensitiveUrl(link.url))
+  if (links.length) {
     lines.push('', '**Links:**')
-    for (const link of card.links) lines.push(`- [${link.label.replace(/[[\]]/g, '')}](${link.url})`)
+    for (const link of links) lines.push(`- [${safe(link.label).replace(/[[\]]/g, '')}](${link.url})`)
   }
   return `${lines
     .join('\n')
@@ -126,6 +138,18 @@ export class SheetStack<T, P = number> {
   back(): SheetEntry<T, P> | null {
     const entry = this.entries.pop() ?? null
     return this.entries.length ? null : entry
+  }
+
+  /** True when an open sheet matches: to close sheets that show what no longer applies. */
+  some(match: (sheet: T) => boolean): boolean {
+    return this.entries.some((entry) => match(entry.sheet))
+  }
+
+  /** Closes every sheet matching `match`, keeping the others in order. */
+  drop(match: (sheet: T) => boolean): void {
+    const kept = this.entries.filter((entry) => !match(entry.sheet))
+    this.entries.length = 0
+    this.entries.push(...kept)
   }
 
   /** `×`: every sheet closes; the panel's position from before the first comes back. */

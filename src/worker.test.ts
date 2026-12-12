@@ -1,5 +1,5 @@
 // Runs the worker's activate(orca) over Orca's mock host, with fixture transcripts and a fake Haiku.
-import { existsSync, mkdirSync, readdirSync, readFileSync, utimesSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync } from 'node:fs'
 import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { JsonValue } from 'orca'
@@ -7,7 +7,7 @@ import { ANSWER_BUDGET_BYTES, jsonBytes } from './budget.ts'
 import type { ClaudeRunner } from './exec.ts'
 import type { GitRunner } from './git.ts'
 import type { InfoCard } from './protocol.ts'
-import { claudeEntries, claudeNoisyEntries, iso, png, sandbox, T0, write, writeClaude } from './test-fixtures.ts'
+import { claudeEntries, claudeNoisyEntries, iso, link, png, sandbox, T0, write, writeClaude } from './test-fixtures.ts'
 import { commitWindow, createWorker, KEEP_COMPARE_FILES, shotReadRoute } from './worker.ts'
 
 const NOW = T0 + 80 * 60_000
@@ -692,6 +692,7 @@ test('worker: the timeline carries counts, progress, attention and commits; Deli
   const F = '\x1f'
   const git: GitRunner = async (args, cwd) => {
     gitCalls.push({ args, cwd })
+    if (args.includes('rev-parse')) return `${cwd}\n${join(cwd, '.git')}\n`
     return `${R}${'c'.repeat(40)}${F}ccccccc${F}${Math.floor((T0 + 8 * 60_000) / 1000)}${F}feat: progress bar\n\ndocs/progress.md\n`
   }
   const {
@@ -727,7 +728,7 @@ test('worker: the timeline carries counts, progress, attention and commits; Deli
       shotCount: timeline.shots.length,
       activeMs: timeline.stats!.activeMs
     })
-    assert.equal(gitCalls.length, 1)
+    assert.equal(gitCalls.length, 2, 'rev-parse, then log')
     assert.equal(gitCalls[0]!.cwd, ws)
 
     const card = await worker.request('session.summary', { key: 'claude:s1' })
@@ -745,7 +746,7 @@ test('worker: the timeline carries counts, progress, attention and commits; Deli
     )
     assert.equal(deliverables.git, true)
     assert.equal(deliverables.commits.length, 1)
-    assert.equal(gitCalls.length, 1, 'commits are cached while the transcript stays the same')
+    assert.equal(gitCalls.length, 2, 'commits are cached while the transcript stays the same')
 
     assert.deepEqual(await worker.request('file.open', { key: 'claude:s1', path: 'docs/progress.md' }), {
       opened: true
@@ -807,6 +808,146 @@ test('worker: the status bar shows who waits, live, even with no panel open', as
     await new Promise((resolve) => setTimeout(resolve, 700))
     assert.equal(host.callsOf('statusBar.update').length, calls, 'an unchanged badge is not sent again')
     assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    box.dispose()
+  }
+})
+
+test('worker: file.open checks again right before opening: a swapped file, a link or a moved focus is refused', async () => {
+  const git: GitRunner = async (args, cwd) => (args.includes('rev-parse') ? `${cwd}\n${join(cwd, '.git')}\n` : '')
+  const {
+    box,
+    ws,
+    host,
+    worker: w
+  } = setup({ git, entries: (dir) => claudeNoisyEntries(dir.replace(/\\/g, '/'), 's1') })
+  const file = write(join(ws, 'docs', 'progress.md'), '# progress')
+  const worker = await mountWorker({ default: w.activate, deactivate: w.deactivate }, { host })
+  try {
+    await worker.request('sessions.list')
+    await worker.request('session.deliverables', { key: 'claude:s1' })
+    const open = () => worker.request('file.open', { key: 'claude:s1', path: 'docs/progress.md' })
+
+    // Turned into a folder after it was listed (the list is cached): refused at once.
+    rmSync(file)
+    mkdirSync(file)
+    await assert.rejects(open(), /not one this session wrote/)
+    rmSync(file, { recursive: true })
+    write(file, '# progress')
+    assert.deepEqual(await open(), { opened: true })
+
+    // The first editor.open fails and the file is swapped meanwhile: the retry is refused.
+    const opens = host.callsOf('editor.open').length
+    host.respond('editor.open', () => {
+      const other = write(join(box.root, 'swap.md'), '# swapped')
+      rmSync(file)
+      renameSync(other, file)
+      throw new Error('no such workspace')
+    })
+    await assert.rejects(open(), /not one this session wrote/)
+    assert.equal(host.callsOf('editor.open').length, opens + 1, 'no second editor.open for a swapped file')
+
+    // The first editor.open fails and the focus moves meanwhile: the retry is refused.
+    host.respond('editor.open', () => {
+      host.respond('workspace.readContext', {
+        workspaceId: 'ctx-2',
+        branch: 'dev',
+        displayName: 'other',
+        terminals: []
+      })
+      throw new Error('no such workspace')
+    })
+    await assert.rejects(open(), /not in the focused workspace/)
+    host.respond('workspace.readContext', { workspaceId: 'ctx-1', branch: 'main', displayName: 'app', terminals: [] })
+    host.respond('editor.open', { opened: true })
+
+    // A folder on the way swapped for a link (a junction on Windows) to the same files elsewhere.
+    const elsewhere = join(box.root, 'elsewhere')
+    write(join(elsewhere, 'progress.md'), '# elsewhere')
+    rmSync(join(ws, 'docs'), { recursive: true })
+    if (link(elsewhere, join(ws, 'docs'), 'dir')) await assert.rejects(open(), /not one this session wrote/)
+  } finally {
+    await worker.deactivate()
+    box.dispose()
+  }
+})
+
+test('worker: an over-long session key is refused, and titles are cut to 300 characters', async () => {
+  const { box, host, worker: w } = setup()
+  host.respond('agent.listSessions', {
+    sessions: [
+      {
+        sessionId: 's1',
+        agent: 'claude',
+        title: 'T'.repeat(5000),
+        workspaceId: 'wl-1',
+        hostId: 'local',
+        branch: 'main',
+        createdAt: T0,
+        updatedAt: T0 + 71 * 60_000,
+        messageCount: 6,
+        totalTokens: 100,
+        running: true
+      },
+      {
+        sessionId: 'x'.repeat(400),
+        agent: 'claude',
+        title: 'long id',
+        workspaceId: 'wl-1',
+        hostId: 'local',
+        branch: 'main',
+        createdAt: T0,
+        updatedAt: T0,
+        messageCount: 1,
+        totalTokens: 1,
+        running: false
+      }
+    ],
+    truncated: false
+  })
+  const worker = await mountWorker({ default: w.activate, deactivate: w.deactivate }, { host })
+  try {
+    const { sessions } = await worker.request('sessions.list')
+    assert.ok(sessions.every((s) => s.title.length <= 300 && s.key.length <= 256))
+    assert.ok(!sessions.some((s) => s.title === 'long id'), 'a session whose key would be too long is not listed')
+    for (const method of ['session.timeline', 'session.summary', 'session.deliverables'] as const) {
+      await assert.rejects(worker.request(method, { key: `claude:${'x'.repeat(400)}` }), /not in the focused workspace/)
+    }
+    await assert.rejects(
+      worker.request('file.open', { key: `claude:${'k'.repeat(10_000)}`, path: 'a.md' }),
+      /not in the focused workspace/
+    )
+    const card = await worker.request('session.summary', { key: 'claude:s1' })
+    assert.ok(card.title.length <= 300)
+    assert.ok(jsonBytes(card) <= 192 * 1024)
+  } finally {
+    await worker.deactivate()
+    box.dispose()
+  }
+})
+
+test('worker: a workspace with no agent session yet still lists its screenshots folder', async () => {
+  const { box, screenshots, host, worker: w } = setup()
+  const fresh = join(box.root, 'fresh')
+  mkdirSync(fresh, { recursive: true })
+  write(join(screenshots, 'fresh', 'landing.png'), png())
+  host.respond('workspace.readContext', { workspaceId: 'ctx-9', branch: 'main', displayName: 'fresh', terminals: [] })
+  host.respond('workspace.list', {
+    workspaces: [
+      { id: 'wl-9', kind: 'folder', name: 'fresh', project: 'fresh', path: fresh, branch: 'main', hostId: 'local' }
+    ],
+    truncated: false
+  })
+  host.respond('agents.list', { agents: [] })
+  host.respond('agent.listSessions', { sessions: [], truncated: false })
+  const worker = await mountWorker({ default: w.activate, deactivate: w.deactivate }, { host })
+  try {
+    const listed = await worker.request('sessions.list')
+    assert.equal(listed.selectedKey, null)
+    const { shots, total } = await worker.request('shots.list', { key: null })
+    assert.equal(total, 1)
+    assert.equal(shots[0]!.fileName, 'landing.png')
   } finally {
     await worker.deactivate()
     box.dispose()

@@ -2,6 +2,7 @@
 import { closeSync, openSync, readFileSync, readSync, statSync } from 'node:fs'
 import {
   askedQuestion,
+  createdTaskId,
   fileTouches,
   progressEvent,
   ProgressTracker,
@@ -65,6 +66,11 @@ export const ACTIVE_GAP_MS = 5 * 60 * 1000
 export const MAX_FILES = 500
 /** Files one turn lists. */
 export const MAX_TURN_FILES = 12
+/** Tool calls kept waiting on their result at most; the oldest is forgotten past it. */
+const MAX_PENDING_CALLS = 500
+
+/** A tool call whose result has not come yet. */
+type PendingCall = { turnId: string; at: number; files: FileTouch[]; creates: boolean; unnamed: boolean }
 
 /** Largest transcript the worker parses whole; bigger files are read from their tail. */
 export const MAX_TRANSCRIPT_BYTES = 24 * 1024 * 1024
@@ -187,6 +193,16 @@ export class TurnBuilder {
   private readonly progress = new ProgressTracker()
   private readonly files = new Map<string, FileTouch & { at: number }>()
   private openQuestion: (AskedQuestion & { at: number }) | null = null
+  /** The call id of the question tool `openQuestion` came from: only its own result answers it. */
+  private openQuestionCall: string | null = null
+  /**
+   * Tool calls waiting on their result, by call id: the files they would write and the task they
+   * would create count only once the result says the call succeeded.
+   */
+  private readonly pending = new Map<string, PendingCall>()
+  /** Calls with no id of their own (Antigravity), oldest first: each step result settles the oldest. */
+  private readonly unnamed: string[] = []
+  private unnamedCount = 0
   private failureStreak = 0
   private lastActive: number | null = null
   private activeMs = 0
@@ -235,11 +251,16 @@ export class TurnBuilder {
     this.current = null
   }
 
+  private closeQuestion() {
+    this.openQuestion = null
+    this.openQuestionCall = null
+  }
+
   user(text: string, at: number) {
     // Injected blocks, Orca notices and mail boilerplate go: a turn of nothing else is no turn.
     const clean = cleanMessage(text)
     if (!clean) return
-    this.openQuestion = null
+    this.closeQuestion()
     this.flush()
     this.touch(at)
     this.userPromptCount += 1
@@ -281,17 +302,32 @@ export class TurnBuilder {
     const clean = cleanMessage(text)
     // `NO_REPLY`: the agent chose to say nothing; a turn with only that is no turn.
     if (!clean || isSilentReply(clean)) return
-    this.openQuestion = null
+    this.closeQuestion()
     // Each assistant message is its own turn; the tools it calls next belong to it.
     if (this.current?.role === 'assistant' && this.current.texts.length) this.flush()
     this.assistantTurn(at).texts.push(clean)
     this.scan(clean, at)
   }
 
-  tool(name: string, at: number, opts: { asks?: boolean; waits?: boolean; input?: unknown } = {}) {
+  /**
+   * A tool call. `callId` (Claude's `tool_use` id, Codex's `call_id`) ties it to its result; a call
+   * without one is settled by the next result in order (`toolResult` with `inOrder`).
+   */
+  tool(
+    name: string,
+    at: number,
+    opts: { asks?: boolean; waits?: boolean; input?: unknown; callId?: string | null } = {}
+  ) {
     const turn = this.assistantTurn(at)
-    this.openQuestion = null
-    if (opts.input !== undefined) this.activity(turn, name, opts.input, at, opts.asks === true)
+    // A question asked by a call with an id stays open until that call's own result (or a prompt) comes.
+    if (!this.openQuestionCall) this.closeQuestion()
+    let id = opts.callId || null
+    if (!id) {
+      id = `#${++this.unnamedCount}`
+      this.unnamed.push(id)
+      if (this.unnamed.length > MAX_PENDING_CALLS) this.unnamed.shift()
+    }
+    if (opts.input !== undefined) this.activity(turn, name, opts.input, at, opts.asks === true, id, !opts.callId)
     const clean = name.length > MAX_TOOL_NAME_CHARS ? `${name.slice(0, MAX_TOOL_NAME_CHARS - 1)}…` : name
     if (!turn.tools.includes(clean)) {
       if (turn.tools.length < MAX_TOOLS_PER_TURN) turn.tools.push(clean)
@@ -302,27 +338,77 @@ export class TurnBuilder {
   }
 
   /** What a tool call's input says: checklist changes, files written, the question it asks. */
-  private activity(turn: Turn, name: string, input: unknown, at: number, asks: boolean) {
+  private activity(
+    turn: Turn,
+    name: string,
+    input: unknown,
+    at: number,
+    asks: boolean,
+    callId: string,
+    unnamed: boolean
+  ) {
     const progress = progressEvent(name, input)
-    if (progress) this.progress.apply(progress, at)
-    for (const file of fileTouches(name, input)) {
-      this.files.delete(file.path)
-      this.files.set(file.path, { ...file, at })
-      if (file.kind === 'delete') continue
-      const list = (turn.files ??= [])
-      if (!list.includes(file.path) && list.length < MAX_TURN_FILES) list.push(file.path)
+    let creates = false
+    if (progress?.kind === 'create' && !progress.id) {
+      // The task's id comes back in the call's result; until then it goes by the call.
+      this.progress.apply({ ...progress, id: null, callId }, at)
+      creates = true
+    } else if (progress) this.progress.apply(progress, at)
+    const files = fileTouches(name, input)
+    if (files.length || creates) {
+      this.pending.set(callId, { turnId: turn.id, at, files, creates, unnamed })
+      if (this.pending.size > MAX_PENDING_CALLS) this.pending.delete(this.pending.keys().next().value!)
     }
     if (asks) {
       const question = askedQuestion(input)
-      if (question) this.openQuestion = { ...question, at }
+      if (question) {
+        this.openQuestion = { ...question, at }
+        this.openQuestionCall = unnamed ? null : callId
+      }
     }
   }
 
-  /** A tool call ended: an answered question closes, and failures in a row are counted. */
-  toolResult(at: number, ok: boolean, closesQuestion = true) {
+  /** The turn a call was made in, wherever it is now. */
+  private turnById(id: string): Turn | null {
+    if (this.current?.id === id) return this.current
+    for (let i = this.turns.length - 1; i >= 0; i--) if (this.turns[i]!.id === id) return this.turns[i]!
+    return null
+  }
+
+  /** A call succeeded: the files it wrote become the session's. */
+  private commitFiles(call: PendingCall) {
+    const turn = this.turnById(call.turnId)
+    for (const file of call.files) {
+      this.files.delete(file.path)
+      this.files.set(file.path, { ...file, at: call.at })
+      if (file.kind === 'delete' || !turn) continue
+      const list = (turn.files ??= [])
+      if (!list.includes(file.path) && list.length < MAX_TURN_FILES) list.push(file.path)
+    }
+  }
+
+  /**
+   * A tool call ended. With `callId`, it settles that call: its files and task count only when it
+   * succeeded, and only its own result answers the question it asked. With `inOrder` (Antigravity
+   * steps, which name no call), it settles the oldest unsettled call. Failures in a row are counted.
+   */
+  toolResult(
+    at: number,
+    ok: boolean,
+    opts: { callId?: string | null; output?: unknown; closesQuestion?: boolean; inOrder?: boolean } = {}
+  ) {
     this.touch(at)
-    if (closesQuestion) this.openQuestion = null
+    const id = opts.callId || (opts.inOrder ? (this.unnamed.shift() ?? null) : null)
+    if (opts.closesQuestion !== false) {
+      if (this.openQuestionCall ? id === this.openQuestionCall : true) this.closeQuestion()
+    }
     this.failureStreak = ok ? 0 : this.failureStreak + 1
+    if (!id) return
+    const call = this.pending.get(id)
+    if (!call) return
+    this.pending.delete(id)
+    if (ok) this.commitFiles(call)
+    if (call.creates) this.progress.settle(id, ok, ok ? createdTaskId(opts.output) : null)
   }
 
   /** Tool input or output: image paths and GitHub links only (plain URLs there are mostly noise). */
@@ -349,6 +435,12 @@ export class TurnBuilder {
     workspaces?: string[]
   }): ParsedTranscript {
     this.flush()
+    // Calls that name no call and never saw a step after them (the newest Antigravity step) count:
+    // their format records no result to wait for.
+    for (const id of this.unnamed) {
+      const call = this.pending.get(id)
+      if (call?.unnamed) this.commitFiles(call)
+    }
     return {
       agent: this.agent,
       sessionId: base.sessionId,

@@ -323,6 +323,14 @@ export const fakeSecrets = {
   )
 }
 
+/** URLs that carry a secret, put together at run time like `fakeSecrets`: never listed or copied as links. */
+export const sensitiveUrls = {
+  query: glue('https://example.com/callback?to', 'ken=', 'Z'.repeat(20)),
+  userinfo: glue('https://bob:', fakeSecrets.urlPassword, '@example.com/repo'),
+  fragment: glue('https://example.com/app#acc', 'ess_to', 'ken=', 'Y'.repeat(16)),
+  signature: glue('https://bucket.example.com/f.png?X-Amz-', 'Signature=', 'abc123def456')
+}
+
 /**
  * Masking cases are written with key words split by `~` (`pass~word=...`, `--pass~word ...`,
  * `Author~ization: Ba~sic ...`), so a secret scanner reading the source sees no assignment, CLI

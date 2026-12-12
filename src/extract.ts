@@ -1,6 +1,7 @@
 // Rule-based extraction from transcript text: links, pull requests and issues, image paths.
 import { cleanMessage } from './clean.ts'
 import type { IssueRef, LinkRef } from './protocol.ts'
+import { isSensitiveUrl } from './redact.ts'
 
 const URL_RE = /\bhttps?:\/\/[^\s<>"'`\])}]+/gi
 const GITHUB_REF_RE = /\bhttps?:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/(pull|issues)\/(\d+)\b/gi
@@ -67,7 +68,8 @@ export class LinkCollector {
 
   add(text: string, timestamp: number): void {
     for (const url of findUrls(text)) {
-      if (this.seen.has(url)) continue
+      // A link with a secret in it (`?token=`, `user:pass@`) is left out: it cannot be shown masked and still work.
+      if (this.seen.has(url) || isSensitiveUrl(url)) continue
       this.seen.set(url, { label: linkLabel(url), url, timestamp })
     }
   }

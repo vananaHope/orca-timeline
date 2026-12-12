@@ -1,6 +1,7 @@
 // What an agent's tool calls say about its work, read passively from the transcript: its to-do
 // checklist, the files it wrote, the question it asks. Pure: unit-tested.
 import type { Progress, ProgressStep, QuestionOption, StepStatus } from './protocol.ts'
+import { redact } from './redact.ts'
 
 /** Steps a checklist keeps, and how long each step's text may be. */
 export const MAX_STEPS = 60
@@ -16,8 +17,9 @@ function text(value: unknown): string | null {
   return typeof value === 'string' && value.trim() ? value.trim() : null
 }
 
+/** Step, question and option text as shown: secrets masked before it is cut, on one line. */
 function cut(value: string, max: number): string {
-  const flat = value.replace(/\s+/g, ' ').trim()
+  const flat = redact(value).replace(/\s+/g, ' ').trim()
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat
 }
 
@@ -65,7 +67,7 @@ function stepOf(value: unknown): (ProgressStep & { removed?: boolean }) | null {
 /** A tool call that touches the checklist: a whole new list, one created task, or one task updated. */
 export type ProgressEvent =
   | { kind: 'replace'; steps: ProgressStep[] }
-  | { kind: 'create'; text: string; status: StepStatus; id: string | null }
+  | { kind: 'create'; text: string; status: StepStatus; id: string | null; callId?: string }
   | { kind: 'update'; id: string; status: StepStatus | 'removed' | null; text: string | null }
 
 const LIST_TOOL_RE = /todo|plan|steps?$|checklist|task_?list/i
@@ -108,9 +110,39 @@ export function progressEvent(name: string, rawInput: unknown): ProgressEvent | 
   return { kind: 'replace', steps }
 }
 
+/**
+ * The id of the task a `TaskCreate` result reports: `{ task: { id } }`, `{ taskId }`, or text such
+ * as `Task #3 created successfully`. Null when it names none.
+ */
+export function createdTaskId(output: unknown): string | null {
+  const fromRecord = (value: unknown): string | null => {
+    const r = toolInput(value)
+    if (!r) return null
+    const task = record(r.task)
+    const id = task?.id ?? task?.taskId ?? r.taskId ?? r.task_id ?? r.id
+    if (typeof id === 'string' && id.trim()) return id.trim()
+    if (typeof id === 'number' && Number.isFinite(id)) return String(id)
+    return null
+  }
+  const found = fromRecord(output)
+  if (found) return found
+  if (Array.isArray(output)) {
+    for (const part of output) {
+      const id = createdTaskId(record(part)?.text ?? part)
+      if (id) return id
+    }
+    return null
+  }
+  if (typeof output !== 'string') return null
+  const m =
+    /\btask\s*#?\s*([\w-]{1,64})\s+(?:was\s+)?created\b/i.exec(output) ??
+    /"(?:taskId|task_id)"\s*:\s*"?([\w-]{1,64})/.exec(output)
+  return m ? m[1]! : null
+}
+
 /** Keeps the newest checklist as tool calls change it. */
 export class ProgressTracker {
-  private steps: (ProgressStep & { id: string; removed: boolean })[] = []
+  private steps: (ProgressStep & { id: string; removed: boolean; fallbackId?: string })[] = []
   private created = 0
   private at = 0
   private seen = false
@@ -125,12 +157,17 @@ export class ProgressTracker {
     }
     if (event.kind === 'create') {
       this.created += 1
-      this.steps.push({
-        text: event.text,
-        status: event.status,
-        id: event.id ?? String(this.created),
-        removed: false
-      })
+      const fallbackId = String(this.created)
+      // Created by a call whose result is still to come: the step goes by the call until then.
+      if (event.callId && !event.id) {
+        this.steps.push({
+          text: event.text,
+          status: event.status,
+          id: `call:${event.callId}`,
+          removed: false,
+          fallbackId
+        })
+      } else this.steps.push({ text: event.text, status: event.status, id: event.id ?? fallbackId, removed: false })
       return
     }
     const step = this.steps.find((s) => s.id === event.id)
@@ -140,17 +177,36 @@ export class ProgressTracker {
     if (event.text) step.text = event.text
   }
 
+  /**
+   * A `TaskCreate` call ended: the step takes the id its result reports (the count of tasks
+   * created so far only when it reports none), or goes when the call failed.
+   */
+  settle(callId: string, ok: boolean, taskId: string | null): void {
+    const index = this.steps.findIndex((s) => s.id === `call:${callId}`)
+    if (index < 0) return
+    const step = this.steps[index]!
+    if (!ok) {
+      this.steps.splice(index, 1)
+      return
+    }
+    step.id = taskId ?? step.fallbackId ?? step.id
+    delete step.fallbackId
+  }
+
   snapshot(): Progress | null {
     if (!this.seen) return null
     const steps = this.steps.filter((s) => !s.removed).map(({ text: t, status }) => ({ text: t, status }))
     if (!steps.length) return null
-    const done = steps.filter((s) => s.status === 'done').length
+    const counts: Record<StepStatus, number> = { done: 0, in_progress: 0, blocked: 0, pending: 0 }
+    for (const step of steps) counts[step.status] += 1
+    const done = counts.done
     return {
       steps: steps.slice(0, MAX_STEPS),
       done,
       total: steps.length,
       percent: Math.round((done / steps.length) * 100),
-      updatedAt: this.at
+      updatedAt: this.at,
+      counts
     }
   }
 }

@@ -20,8 +20,13 @@ const LONE_TAG_RE = new RegExp(`<\\/?(?:${BLOCK_TAGS.join('|')})(?:\\s[^>]*)?>`,
 /** Tags that only wrap what the person typed: the tags go, their content stays. */
 const WRAPPER_TAG_RE = /<\/?(?:USER_REQUEST|user_query|user_request)\s*>/gi
 
-/** Bracketed notices Orca writes into a conversation: `[Orca: …]`, `[Your SOUL.md was updated …]`, mail boilerplate. */
-const NOTICE_START_RE =
+/** Bracketed notices Orca writes into a conversation: `[Orca: …]`, `[Your SOUL.md was updated …]`. */
+const NOTICE_START_RE = /\[(?:Orca(?:\s+rules\s+update)?\s*:|Your\s+(?:SOUL|MEMORY)\.md\s+(?:was\s+updated|changed))/gi
+/**
+ * The boilerplate Orca appends to agent mail: `[Payload: …]`, `[To give this worker …]`,
+ * `[Agent mail. …]`. Removed only from a mail's body: a person may well write `[Payload: v2]`.
+ */
+const MAIL_NOTICE_START_RE =
   /\[(?:Orca(?:\s+rules\s+update)?\s*:|Your\s+(?:SOUL|MEMORY)\.md\s+(?:was\s+updated|changed)|Payload\s*:|To\s+give\s+this\s+worker\b|Agent\s+mail\.)/gi
 
 /** `NO_REPLY` / `NO REPLY`: an agent that chose to stay silent. */
@@ -60,15 +65,15 @@ function noticeEnd(text: string, start: number): number {
   return line === -1 ? text.length : line
 }
 
-function stripNotices(text: string): string {
+function stripNotices(text: string, start: RegExp = NOTICE_START_RE): string {
   let out = ''
   let from = 0
-  NOTICE_START_RE.lastIndex = 0
-  for (let m = NOTICE_START_RE.exec(text); m; m = NOTICE_START_RE.exec(text)) {
+  start.lastIndex = 0
+  for (let m = start.exec(text); m; m = start.exec(text)) {
     if (m.index < from) continue
     out += text.slice(from, m.index)
     from = noticeEnd(text, m.index)
-    NOTICE_START_RE.lastIndex = from
+    start.lastIndex = from
   }
   return out + text.slice(from)
 }
@@ -98,7 +103,7 @@ export function compressAgentMail(text: string): string {
   if (before) parts.push(before)
   headers.forEach((header, i) => {
     const end = i + 1 < headers.length ? headers[i + 1]!.index : text.length
-    const body = stripNotices(text.slice(header.index + header[0].length, end))
+    const body = stripNotices(text.slice(header.index + header[0].length, end), MAIL_NOTICE_START_RE)
     const lines = body
       .split('\n')
       .map((line) => line.trim())

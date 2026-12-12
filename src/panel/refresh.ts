@@ -42,6 +42,22 @@ export class TimelineRefreshGate {
   }
 }
 
+/**
+ * True when a change should still reload the session's timeline (Questions, Stuck, progress) though
+ * the summary waits: the person sees the Deliverables tab, whose Questions and Stuck pills stay live.
+ */
+export function refreshesQuietly(view: PanelView): boolean {
+  return view.visible && view.view === 'session' && view.tab === 'deliverables'
+}
+
+/** How often the panel looks again at a running session with no event: a silent agent turns Stuck in time. */
+export const ATTENTION_TICK_MS = 60 * 1000
+
+/** A tick reloads only a running session: a finished one cannot turn Stuck. */
+export function tickRefreshes(session: { running: boolean } | null | undefined): boolean {
+  return session?.running === true
+}
+
 /** What loading a session gave: each part on its own, so one failing does not hide the other. */
 export type SessionLoad<T, C> = { timeline: T | null; card: C | null; timelineError: unknown; cardError: unknown }
 
