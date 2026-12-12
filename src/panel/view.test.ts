@@ -1,15 +1,17 @@
 import { assert, test } from 'orca/testing'
-import type { ActiveWorkspace, InfoCard, Progress } from '../protocol'
-import { evasiveSecretUrls, fakeSecrets, secretUrlParams, sensitiveUrls, urlsWithSecrets } from '../test-fixtures'
+import type { ActiveWorkspace, Progress } from '../protocol'
+import * as view from './view'
 import {
   agentStrip,
-  cardMarkdown,
+  deliverableCount,
+  deliverableFilters,
   settledDraft,
   optionLabel,
   progressLabel,
   progressSegments,
   screenshotRule,
   SheetStack,
+  shotStep,
   statsLine
 } from './view'
 
@@ -52,55 +54,6 @@ test('progress bar: done, in progress, blocked and waiting parts in that order',
   assert.equal(progressLabel(progress), '2 of 5 steps done')
   assert.deepEqual(progressSegments(null), [], 'no checklist: no bar')
   assert.deepEqual(progressSegments({ ...progress, steps: [], total: 0, done: 0 }), [])
-})
-
-test('card Markdown: summary, counts, checklist and links; no PR or issue badges', () => {
-  const card: InfoCard = {
-    key: 'claude:s',
-    title: 'Dark mode',
-    goal: 'Finish dark mode',
-    status: 'Waiting on review',
-    nextStep: 'Merge it',
-    links: [{ label: 'acme/app PR #34', url: 'https://github.com/acme/app/pull/34', timestamp: 1 }],
-    stats: { turnCount: 3, fileCount: 1, commitCount: 0, shotCount: 0, activeMs: 0 },
-    progress,
-    recent: [],
-    engine: 'haiku',
-    generatedAt: 1,
-    userPromptCount: 2,
-    pending: false,
-    notice: null
-  }
-  const md = cardMarkdown(card, card.stats, progress)
-  assert.equal(
-    md,
-    [
-      '## Dark mode',
-      '',
-      '**Goal:** Finish dark mode',
-      '**Status:** Waiting on review',
-      '**Next:** Merge it',
-      '',
-      '3 turns · 1 file · 0 commits',
-      '',
-      '**Progress:** 2 of 5 steps done (40%)',
-      '- [x] Parse',
-      '- [x] Draw',
-      '- [~] Test',
-      '- [!] Fix CI',
-      '- [ ] Ship',
-      '',
-      '**Links:**',
-      '- [acme/app PR #34](https://github.com/acme/app/pull/34)',
-      ''
-    ].join('\n')
-  )
-  const bare = cardMarkdown(
-    { ...card, goal: null, status: null, nextStep: null, links: [], recent: [{ role: 'user', text: 'hi', at: 1 }] },
-    null,
-    null
-  )
-  assert.equal(bare, '## Dark mode\n\n- **You:** hi\n')
 })
 
 function ws(name: string, branch: string, states: ('working' | 'waiting' | 'blocked' | 'done')[]): ActiveWorkspace {
@@ -182,71 +135,6 @@ test('progress bar: a checklist longer than its carried steps is drawn from its 
   )
 })
 
-test('card Markdown: secrets in the title, summary and steps are masked; secret links left out', () => {
-  const token = fakeSecrets.githubToken()
-  const card: InfoCard = {
-    key: 'claude:s',
-    title: `Deploy ${token}`,
-    goal: `Use ${fakeSecrets.anthropic}`,
-    status: null,
-    nextStep: null,
-    links: [
-      { label: 'ok', url: 'https://example.com/ok', timestamp: 1 },
-      { label: 'cb', url: sensitiveUrls.query, timestamp: 1 },
-      { label: 'repo', url: sensitiveUrls.userinfo, timestamp: 1 }
-    ],
-    stats: { turnCount: 1, fileCount: 0, commitCount: 0, shotCount: 0, activeMs: 0 },
-    progress: null,
-    recent: [],
-    engine: 'haiku',
-    generatedAt: 1,
-    userPromptCount: 1,
-    pending: false,
-    notice: null
-  }
-  const steps: Progress = {
-    steps: [{ text: `Rotate ${fakeSecrets.githubPat}`, status: 'pending' }],
-    done: 0,
-    total: 1,
-    percent: 0,
-    updatedAt: 1
-  }
-  const md = cardMarkdown(card, card.stats, steps)
-  for (const secret of [
-    token,
-    fakeSecrets.anthropic,
-    fakeSecrets.githubPat,
-    sensitiveUrls.query,
-    sensitiveUrls.userinfo
-  ])
-    assert.ok(!md.includes(secret), 'nothing secret is copied')
-  assert.ok(md.includes('https://example.com/ok'))
-})
-
-test('card Markdown: the recent turns copied without a summary carry no URL signature or token value', () => {
-  const card: InfoCard = {
-    key: 'claude:s',
-    title: 'Upload',
-    goal: null,
-    status: null,
-    nextStep: null,
-    links: [],
-    stats: { turnCount: 2, fileCount: 0, commitCount: 0, shotCount: 0, activeMs: 0 },
-    progress: null,
-    recent: urlsWithSecrets()
-      .split('\n')
-      .map((text, i) => ({ role: i % 2 ? ('assistant' as const) : ('user' as const), text, at: i })),
-    engine: 'rules',
-    generatedAt: 1,
-    userPromptCount: 1,
-    pending: false,
-    notice: null
-  }
-  const md = cardMarkdown(card, card.stats, null)
-  for (const p of secretUrlParams) assert.ok(!md.includes(p.value), `${p.name}'s value is not copied`)
-  assert.ok(md.includes('X-Amz-Signature=[REDACTED]'))
-})
-
 test('sheets: those of a session close when another takes its place; the settings drawer stays', () => {
   const stack = new SheetStack<{ kind: string }, number>()
   stack.open({ kind: 'settings' }, 10, 'open:settings')
@@ -273,25 +161,61 @@ test('settings: a save that answers clears only the draft it sent; typing done m
   assert.equal(settledDraft(null, '7'), '7', 'typed after a save that sent no draft: kept')
 })
 
-test('card Markdown: encoded, session, array and redirect URL secrets are masked in recent turns and left out of links', () => {
-  const { urls, values } = evasiveSecretUrls()
-  const card: InfoCard = {
-    key: 'codex:s',
-    title: 'Login',
-    goal: null,
-    status: null,
-    nextStep: null,
-    links: urls.map((url, i) => ({ label: `l${i}`, url, timestamp: i })),
-    stats: { turnCount: 1, fileCount: 0, commitCount: 0, shotCount: 0, activeMs: 0 },
-    progress: null,
-    recent: urls.map((text, i) => ({ role: 'assistant' as const, text, at: i })),
-    engine: 'rules',
-    generatedAt: 1,
-    userPromptCount: 1,
-    pending: false,
-    notice: null
-  }
-  const md = cardMarkdown(card, card.stats, null)
-  for (const value of values) assert.ok(!md.includes(value), 'not copied')
-  for (const url of urls) assert.ok(!md.includes(`](${url})`), 'no such link is copied')
+test('deliverables: All, Shots, Files and Commits only; no Links filter', () => {
+  const d = {
+    files: [{ path: 'a.ts' }, { path: 'b.ts' }],
+    commits: [{ hash: 'c1' }],
+    links: [{ label: 'acme/app PR #34', url: 'https://github.com/acme/app/pull/34', timestamp: 1 }]
+  } as never
+  assert.deepEqual(
+    deliverableFilters(d, 3, true).map((x) => [x.id, x.label, x.n]),
+    [
+      ['all', 'All', 0],
+      ['shots', 'Shots', 3],
+      ['files', 'Files', 2],
+      ['commits', 'Commits', 1]
+    ]
+  )
+  assert.deepEqual(
+    deliverableFilters(d, 3, false).map((x) => x.id),
+    ['all', 'shots'],
+    'no session: only All and Shots'
+  )
+})
+
+test('deliverables count: shots, files and commits; shared links are not counted', () => {
+  const d = { files: [{}, {}], commits: [{}], links: [{}, {}, {}, {}] } as never
+  assert.equal(deliverableCount(d, null, 3, true), 6)
+  assert.equal(
+    deliverableCount(null, { fileCount: 4, commitCount: 2 }, 1, true),
+    7,
+    'before the deliverables load, the stats stand in'
+  )
+  assert.equal(deliverableCount(null, null, 2, true), 0)
+  assert.equal(deliverableCount(d, { fileCount: 9, commitCount: 9 }, 5, false), 5, 'no session: shots only')
+})
+
+test('info card: no Markdown copy of the summary is offered', () => {
+  assert.equal('cardMarkdown' in view, false)
+})
+
+test('shot sheet: ← and → step through the shown shots and stop at either end', () => {
+  assert.equal(shotStep(0, 3, 1), 1)
+  assert.equal(shotStep(2, 3, -1), 1)
+  assert.equal(shotStep(0, 3, -1), null, 'no shot before the first')
+  assert.equal(shotStep(2, 3, 1), null, 'no shot after the last')
+  assert.equal(shotStep(0, 1, 1), null)
+})
+
+test('shot sheet: stepping to another shot keeps the panel position and opener for when it closes', () => {
+  type ShotSheet = { kind: 'shot'; index: number }
+  const stack = new SheetStack<ShotSheet>()
+  stack.open({ kind: 'shot', index: 0 }, 420, 'tile:a')
+  stack.replace({ kind: 'shot', index: 1 })
+  stack.replace({ kind: 'shot', index: 2 })
+  assert.deepEqual(stack.current, { kind: 'shot', index: 2 })
+  assert.equal(stack.depth, 1, 'stepping opens no new sheet: one Back closes it')
+  const closed = stack.back()
+  assert.deepEqual([closed?.position, closed?.opener], [420, 'tile:a'])
+  assert.equal(stack.current, null)
 })

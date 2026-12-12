@@ -1,10 +1,12 @@
-// The Shot Compare editor: opens a temporary `.shotcompare.json` and compares its two shots full size.
-import type { CompareSide } from '../protocol'
+// The Shot Compare editor: opens a temporary `.shotcompare.json` and compares its two shots full
+// size, or shows its one shot large.
+import type { CompareResolved, CompareSide } from '../protocol'
 import { addStyle, followTheme, h, icon } from '../ui/dom'
 import { stamp } from '../ui/format'
-import { compareReader, loadImage } from '../ui/images'
+import { compareReader, dataUrlBytes, loadImage } from '../ui/images'
 import { createSlider, SLIDER_CSS, type Slider } from '../ui/slider'
 import { parseCompareText, snapshotName } from './descriptor'
+import { fitScale, nextZoom, zoomLabel } from './zoom'
 
 addStyle(`
 :root { color-scheme: light dark; }
@@ -30,6 +32,11 @@ main .cmp-scroll { flex: 1; min-height: 0; align-items: flex-start; }
 .msg { margin: auto; color: var(--orca-muted-foreground); text-align: center; max-width: 420px; }
 .msg b { display: block; color: var(--orca-foreground); margin-bottom: 4px; }
 footer { padding: 4px 12px 8px; font-size: 11px; color: var(--orca-muted-foreground); }
+.single-head .side { flex: 1 1 200px; }
+.zoom { min-width: 48px; text-align: center; font-variant-numeric: tabular-nums; font-size: 12px; color: var(--orca-muted-foreground); }
+.viewer { flex: 1; min-height: 0; overflow: auto; display: flex; border-radius: 6px; background: color-mix(in srgb, var(--orca-muted) 55%, transparent); }
+.viewer img { margin: auto; display: block; flex: none; image-rendering: auto; }
+.viewer.actual img { image-rendering: pixelated; }
 ${SLIDER_CSS}
 `)
 followTheme()
@@ -37,8 +44,10 @@ followTheme()
 const root = h('div', { id: 'root' })
 document.body.append(root)
 
-/** The two shots, as the worker resolved the file's token. */
+/** The shots, as the worker resolved the file's token. */
 let descriptor: { before: CompareSide; after: CompareSide } | null = null
+/** The one shot a single view shows, with its image, natural size and zoom (null: fit the window). */
+let single: { side: CompareSide; src: string; width: number; height: number; zoom: number | null } | null = null
 let slider: Slider | null = null
 let mode: 'fit' | 'original' = 'fit'
 let swapped = false
@@ -97,6 +106,7 @@ function draw() {
   const [before, after] = sides()
   const now = Date.now()
   const position = slider?.position() ?? 50
+  slider?.dispose()
   slider = createSlider({
     before: { src: images.get(before.shotId)!, label: before.title, time: stamp(before.at, now) },
     after: { src: images.get(after.shotId)!, label: after.title, time: stamp(after.at, now) },
@@ -176,38 +186,144 @@ function draw() {
   })
 }
 
+async function exportSingle() {
+  if (!single) return
+  const { mime, bytes } = dataUrlBytes(single.src)
+  await orca.files?.saveAs({ suggestedName: single.side.fileName, mimeType: mime, data: bytes.buffer })
+}
+
+/** The scale the single view draws at: its zoom, or what fits the viewer. */
+function singleScale(viewer: HTMLElement): number {
+  if (!single) return 1
+  return single.zoom ?? fitScale(single, { width: viewer.clientWidth - 16, height: viewer.clientHeight - 16 })
+}
+
+function drawSingle() {
+  if (!single) return
+  const s = single
+  const now = Date.now()
+  const img = h('img', { src: s.src, alt: s.side.title, draggable: 'false' })
+  const viewer = h(
+    'div',
+    { class: `viewer ${s.zoom === 1 ? 'actual' : ''}`, tabIndex: 0, 'aria-label': s.side.title },
+    img
+  )
+  const zoomText = h('span', { class: 'zoom', 'aria-live': 'polite' })
+  const size = () => {
+    const scale = singleScale(viewer)
+    img.style.width = `${Math.round(s.width * scale)}px`
+    img.style.height = `${Math.round(s.height * scale)}px`
+    zoomText.textContent = s.zoom === null ? `Fit · ${zoomLabel(scale)}` : zoomLabel(scale)
+  }
+  const setZoom = (zoom: number | null) => {
+    s.zoom = zoom
+    drawSingle()
+  }
+  const btn = (text: string, title: string, on: boolean, click: () => void, glyph?: string) =>
+    h('button', { class: `btn ${on ? 'on' : ''}`, title, on: { click } }, glyph ? icon(glyph) : null, text)
+  root.replaceChildren(
+    h(
+      'header',
+      { class: 'single-head' },
+      h(
+        'div',
+        { class: 'side' },
+        h('b', null, stamp(s.side.at, now)),
+        h('div', { class: 't', title: s.side.fileName }, s.side.title),
+        s.side.note ? h('div', { class: 'n', title: s.side.note }, s.side.note) : null
+      ),
+      h(
+        'div',
+        { class: 'tools' },
+        btn('Fit', 'Fit to the window (0)', s.zoom === null, () => setZoom(null), 'fit'),
+        btn('100%', 'Actual pixels (1)', s.zoom === 1, () => setZoom(1), 'actual'),
+        btn('−', 'Zoom out (-)', false, () => setZoom(nextZoom(singleScale(viewer), -1))),
+        zoomText,
+        btn('+', 'Zoom in (+)', false, () => setZoom(nextZoom(singleScale(viewer), 1))),
+        btn('Export', 'Save this image', false, () => void exportSingle().catch(() => undefined), 'download')
+      )
+    ),
+    h('main', null, viewer),
+    h('footer', null, 'Fit (0) or 100% (1); zoom with + and −. Scroll or drag the scrollbars to pan.')
+  )
+  requestAnimationFrame(() => {
+    size()
+    viewer.focus({ preventScroll: true })
+  })
+  singleLayout = size
+}
+
+let singleLayout: (() => void) | null = null
+
 let showSeq = 0
 async function show(text: string) {
   const seq = ++showSeq
   const parsed = parseCompareText(text)
   if (!parsed) {
     descriptor = null
+    single = null
+    singleLayout = null
     message('Not a Session Timeline comparison', 'Open two shots from the Timeline panel with “Open large compare”.')
     return
   }
   message('Loading images…', 'Full-size images come from the plugin worker in small chunks.')
   try {
-    // The file names no image: the worker says which two shots its token stands for.
-    const resolved = await orca.plugin.request('compare.resolve', { token: parsed.token })
+    // The file names no image: the worker says which shots its token stands for.
+    const resolved: CompareResolved = await orca.plugin.request('compare.resolve', { token: parsed.token })
     if (seq !== showSeq) return
     const reader = compareReader(parsed.token)
+    if (resolved.mode === 'single') {
+      const src = await loadImage(resolved.before.shotId, reader)
+      const natural = await decode(src)
+      if (seq !== showSeq) return
+      descriptor = null
+      slider?.dispose()
+      slider = null
+      single = { side: resolved.before, src, width: natural.naturalWidth, height: natural.naturalHeight, zoom: null }
+      drawSingle()
+      return
+    }
     const [b, a] = await Promise.all([
       loadImage(resolved.before.shotId, reader),
       loadImage(resolved.after.shotId, reader)
     ])
     if (seq !== showSeq) return
-    descriptor = resolved
+    single = null
+    singleLayout = null
+    descriptor = { before: resolved.before, after: resolved.after }
     images.set(resolved.before.shotId, b)
     images.set(resolved.after.shotId, a)
     draw()
   } catch (error) {
     if (seq !== showSeq) return
     descriptor = null
+    single = null
+    singleLayout = null
     message('Could not open this comparison', error instanceof Error ? error.message : String(error))
   }
 }
 
 document.addEventListener('keydown', (event) => {
+  if (single) {
+    const s = single
+    const viewer = root.querySelector<HTMLElement>('.viewer')
+    const scale = viewer ? singleScale(viewer) : 1
+    const zoom =
+      event.key === '0'
+        ? null
+        : event.key === '1'
+          ? 1
+          : event.key === '+' || event.key === '='
+            ? nextZoom(scale, 1)
+            : event.key === '-'
+              ? nextZoom(scale, -1)
+              : undefined
+    if (zoom === undefined || event.ctrlKey || event.metaKey || event.altKey) return
+    s.zoom = zoom
+    drawSingle()
+    event.preventDefault()
+    return
+  }
   if (!slider || document.activeElement === slider.el) return
   if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
     slider.el.focus()
@@ -215,7 +331,10 @@ document.addEventListener('keydown', (event) => {
     event.preventDefault()
   }
 })
-window.addEventListener('resize', () => slider?.layout())
+window.addEventListener('resize', () => {
+  slider?.layout()
+  singleLayout?.()
+})
 
 const docApi = orca.document
 if (!docApi) message('Shot Compare', 'This page runs as a custom editor.')

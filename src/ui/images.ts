@@ -39,6 +39,15 @@ export async function fetchImageBlob(shotId: string, reader: ChunkReader = readC
   return new Blob(parts, { type: mime })
 }
 
+/** The bytes and type a `data:` URL holds (as `loadImage` makes them), for saving the image. */
+export function dataUrlBytes(url: string): { mime: string; bytes: Uint8Array<ArrayBuffer> } {
+  const m = /^data:([^;,]*)(;base64)?,(.*)$/s.exec(url)
+  if (!m) return { mime: 'application/octet-stream', bytes: new Uint8Array(0) }
+  const mime = m[1] || 'application/octet-stream'
+  if (m[2]) return { mime, bytes: decodeBase64(m[3]!) }
+  return { mime, bytes: new TextEncoder().encode(decodeURIComponent(m[3]!)) as Uint8Array<ArrayBuffer> }
+}
+
 function blobToDataUrl(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader()

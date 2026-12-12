@@ -14,6 +14,7 @@ import {
   endsWithQuestion,
   findImagePaths,
   findReferences,
+  keepLines,
   LinkCollector,
   mergeReferences,
   preview
@@ -245,7 +246,8 @@ export class TurnBuilder {
     if (moreTools > 0) turn.tools.push(`+${moreTools} more`)
     // Secrets are masked before the text is cut short, so a cut never leaves part of one behind.
     const text = texts.length ? redact(texts[texts.length - 1]!) : ''
-    turn.text = preview(text)
+    // The panel draws headings, lists and code from the text: its line breaks stay.
+    turn.text = keepLines(text)
     if (turn.role === 'assistant' && !turn.state && text && endsWithQuestion(text)) turn.state = 'asked'
     if (turn.text || turn.tools.length) this.turns.push(turn)
     this.current = null

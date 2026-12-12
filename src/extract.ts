@@ -118,6 +118,19 @@ export function preview(text: string, max = 600): string {
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat
 }
 
+/**
+ * Keeps a message's shape (line breaks, paragraphs, lists, code blocks) and cuts it to `max`
+ * characters: spaces at line ends go and runs of blank lines fold to one.
+ */
+export function keepLines(text: string, max = 600): string {
+  const kept = text
+    .replace(/\r\n?/g, '\n')
+    .replace(/[ \t]+$/gm, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .replace(/^\n+|\s+$/g, '')
+  return kept.length > max ? `${kept.slice(0, max - 1)}…` : kept
+}
+
 /** Removes what agents and Orca inject into a message (`<system-reminder>`, `[Orca: …]`, mail boilerplate). */
 export function stripInjected(text: string): string {
   return cleanMessage(text)

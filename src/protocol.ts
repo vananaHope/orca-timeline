@@ -229,6 +229,10 @@ export type CompareFileSide = { title: string; note: string; at: number; fileNam
 
 export type CompareSide = CompareFileSide & { shotId: string }
 
+/** What a compare file's token stands for: two shots side by side, or one shot shown large. */
+export type CompareResolved =
+  { mode: 'compare'; before: CompareSide; after: CompareSide } | { mode: 'single'; before: CompareSide; after: null }
+
 declare module 'orca' {
   interface PluginRequests {
     /** Sessions of the focused workspace, newest first, and the one to show first. */
@@ -268,13 +272,16 @@ declare module 'orca' {
       input: { shotId: string; offset: number; compareToken?: string | null }
       output: ImageChunk
     }
-    /** Writes a temporary `.shotcompare.json` for two listed shots (by id) and opens it in the compare editor. */
+    /**
+     * Writes a temporary `.shotcompare.json` for listed shots (by id) and opens it in the compare
+     * editor: two shots compare, `before` alone (no `after`) is shown large.
+     */
     'compare.open': {
-      input: { before: string; after: string }
+      input: { before: string; after?: string | null }
       output: { opened: boolean; path: string; relativePath: string }
     }
-    /** The two shots a compare file's token stands for; unknown tokens are refused. */
-    'compare.resolve': { input: { token: string }; output: { before: CompareSide; after: CompareSide } }
+    /** The shot or two a compare file's token stands for; unknown tokens are refused. */
+    'compare.resolve': { input: { token: string }; output: CompareResolved }
   }
   interface PluginPanelEvents {
     /** The focused workspace or its agents changed: list the sessions again. */

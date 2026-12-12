@@ -1,7 +1,7 @@
 // Runs the worker's activate(orca) over Orca's mock host, with fixture transcripts and a fake Haiku.
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync } from 'node:fs'
 import { join } from 'node:path'
-import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
 import type { JsonValue } from 'orca'
 import { ANSWER_BUDGET_BYTES, jsonBytes } from './budget.ts'
 import type { ClaudeRunner } from './exec.ts'
@@ -28,6 +28,7 @@ function setup(
     storage?: Record<string, JsonValue>
     git?: GitRunner
     entries?: (ws: string) => unknown[]
+    results?: Record<string, unknown>
   } = {}
 ) {
   const box = sandbox()
@@ -104,7 +105,8 @@ function setup(
       'editor.open': { opened: true },
       'statusBar.update': { ok: true },
       'terminal.focus': { focused: true },
-      'workspace.open': { opened: true }
+      'workspace.open': { opened: true },
+      ...options.results
     }
   })
   return { box, ws, screenshots, host, worker, prompts }
@@ -197,7 +199,7 @@ test('worker: compare tabs open by token; the file names no image; compare files
     assert.ok(!text.includes(a!.id) && !text.includes(a!.path), 'no shot id or path in the file')
     const token = (JSON.parse(text) as { token: string }).token
     const resolved = await worker.request('compare.resolve', { token })
-    assert.deepEqual([resolved.before.shotId, resolved.after.shotId], [a!.id, b!.id])
+    assert.deepEqual([resolved.mode, resolved.before.shotId, resolved.after?.shotId], ['compare', a!.id, b!.id])
     await assert.rejects(worker.request('compare.resolve', { token: 'A'.repeat(32) }), /expired/)
     await assert.rejects(
       worker.request('compare.open', { before: Buffer.from(join(ws, 'x.png')).toString('base64url'), after: b!.id }),
@@ -265,6 +267,93 @@ test('worker: shots are read only in their workspace; the compare editor only wi
       worker.request('shot.readImageChunk', { shotId: 'C'.repeat(24), offset: 0, compareToken: token }, editor),
       /not part of the focused workspace or this comparison/
     )
+  } finally {
+    await worker.deactivate()
+    box.dispose()
+  }
+})
+
+test('worker: one shot opens large in a tab by token; only that shot is read, only in its workspace', async () => {
+  const { box, ws, host, worker: w } = setup()
+  const worker = await mountWorker({ default: w.activate, deactivate: w.deactivate }, { host })
+  try {
+    await worker.request('sessions.list')
+    const { shots } = await worker.request('shots.list', { key: 'claude:s1' })
+    const [a, b] = shots
+    const opened = await worker.request('compare.open', { before: a!.id })
+    assert.equal(opened.opened, true)
+    assert.deepEqual(host.callsOf('editor.open').at(-1), { workspaceId: 'wl-1', path: opened.relativePath })
+    assert.ok(opened.relativePath.startsWith('.session-timeline/') && opened.relativePath.endsWith('.shotcompare.json'))
+    const text = readFileSync(opened.path, 'utf8')
+    assert.ok(!text.includes(a!.id) && !text.includes(a!.path), 'no shot id or path in the file')
+    const token = (JSON.parse(text) as { token: string }).token
+    const resolved = await worker.request('compare.resolve', { token })
+    assert.equal(resolved.mode, 'single')
+    assert.equal(resolved.before.shotId, a!.id)
+    assert.equal(resolved.after, null)
+    assert.equal(
+      (await worker.request('compare.open', { before: a!.id, after: null })).opened,
+      true,
+      'null after: single'
+    )
+
+    const editor = { panel: 'shot-compare' }
+    assert.equal(
+      (await worker.request('shot.readImageChunk', { shotId: a!.id, offset: 0, compareToken: token }, editor)).done,
+      true
+    )
+    await assert.rejects(
+      worker.request('shot.readImageChunk', { shotId: b!.id, offset: 0, compareToken: token }, editor),
+      /not part of the focused workspace or this comparison/
+    )
+    await assert.rejects(
+      worker.request('compare.open', { before: Buffer.from(join(ws, 'x.png')).toString('base64url') }),
+      /Pick a listed shot/
+    )
+    await assert.rejects(worker.request('compare.open', { before: 42 as never }), /Pick a listed shot/)
+
+    // Focus moves to another workspace: its panel cannot open this one's shot, the open tab keeps working.
+    const other = join(box.root, 'other')
+    write(join(other, 'README.md'), 'x')
+    await new Promise((resolve) => setTimeout(resolve, 1100))
+    focusOther(host, ws, other)
+    await worker.emit('workspace.changed', { context: null })
+    await assert.rejects(worker.request('compare.open', { before: a!.id }), /listed shot of this workspace/)
+    assert.equal(
+      (await worker.request('shot.readImageChunk', { shotId: a!.id, offset: 0, compareToken: token }, editor)).done,
+      true
+    )
+    assert.match(String(await worker.command('session-timeline.cleanupCompare')), /removed 2/)
+    await assert.rejects(worker.request('compare.resolve', { token }), /expired/)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    box.dispose()
+  }
+})
+
+test('worker: a compare file whose record in storage fails is removed at once', async () => {
+  const {
+    box,
+    ws,
+    host,
+    worker: w
+  } = setup({
+    results: {
+      'storage.set': () => {
+        throw hostError('unavailable', 'storage is full')
+      }
+    }
+  })
+  const worker = await mountWorker({ default: w.activate, deactivate: w.deactivate }, { host })
+  try {
+    await worker.request('sessions.list')
+    const { shots } = await worker.request('shots.list', { key: 'claude:s1' })
+    await assert.rejects(worker.request('compare.open', { before: shots[0]!.id }), /storage is full/)
+    const folder = join(ws, '.session-timeline')
+    const left = existsSync(folder) ? readdirSync(folder).filter((name) => name.endsWith('.shotcompare.json')) : []
+    assert.deepEqual(left, [], 'no compare file is left behind')
+    assert.equal(host.callsOf('editor.open').length, 0, 'nothing is opened')
   } finally {
     await worker.deactivate()
     box.dispose()

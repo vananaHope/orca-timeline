@@ -25,7 +25,7 @@ test('claude: wrappers, notices and silent replies never become turns; mail fold
       ['user', 'Add a progress bar to the panel'],
       ['assistant', 'Planning the work.'],
       ['user', 'Please also update the README.'],
-      ['user', '✉ worker_done · 1a2b3c4d: Session timeline redesign done All checks pass; nothing left.'],
+      ['user', '✉ worker_done · 1a2b3c4d: Session timeline redesign done\nAll checks pass; nothing left.'],
       ['assistant', 'Writing the bar.']
     ]
   )
@@ -93,7 +93,7 @@ test('codex: wrappers and NO REPLY go; update_plan, apply_patch files, mail and 
     [
       ['user', 'Port the parser to Rust', []],
       ['assistant', '', ['update_plan', 'apply_patch']],
-      ['user', '✉ question · coordinator: Which port? Should the dev server use 5173 or 3000?', []],
+      ['user', '✉ question · coordinator: Which port?\nShould the dev server use 5173 or 3000?', []],
       ['assistant', '', ['shell']]
     ]
   )

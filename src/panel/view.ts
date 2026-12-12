@@ -1,15 +1,14 @@
 // What the panel shows, computed apart from the DOM: counts, the progress bar, the agent strip,
-// the card as Markdown, and the drill-down sheets. Pure: unit-tested in Node.
+// the Deliverables filters, and the drill-down sheets. Pure: unit-tested in Node.
 import type {
   ActiveWorkspace,
-  InfoCard,
+  Deliverables,
   Progress,
   QuestionOption,
   SessionStats,
   StepStatus,
   WorkspaceRef
 } from '../protocol'
-import { isSensitiveUrl, redact } from '../redact'
 import { duration } from '../ui/format'
 
 function plural(n: number, one: string, many = `${one}s`): string {
@@ -52,34 +51,36 @@ export function progressLabel(progress: Progress): string {
   return `${progress.done} of ${plural(progress.total, 'step')} done`
 }
 
-const STEP_MARK: Record<StepStatus, string> = { done: 'x', in_progress: '~', blocked: '!', pending: ' ' }
+export type DeliverableFilter = 'all' | 'shots' | 'files' | 'commits'
 
-/** The Info Card as Markdown for the clipboard: summary, counts, checklist and links, secrets masked. */
-export function cardMarkdown(card: InfoCard, stats: SessionStats | null, progress: Progress | null): string {
-  const safe = (text: string) => redact(text).replace(/\s*\n\s*/g, ' ')
-  const lines = [`## ${safe(card.title) || 'Session'}`, '']
-  if (card.goal) lines.push(`**Goal:** ${safe(card.goal)}`)
-  if (card.status) lines.push(`**Status:** ${safe(card.status)}`)
-  if (card.nextStep) lines.push(`**Next:** ${safe(card.nextStep)}`)
-  if (!card.goal && card.recent.length) {
-    for (const r of card.recent) lines.push(`- **${r.role === 'user' ? 'You' : 'Agent'}:** ${safe(r.text)}`)
-  }
-  const counts = statsLine(stats)
-  if (counts) lines.push('', counts)
-  if (progress?.total) {
-    lines.push('', `**Progress:** ${progressLabel(progress)} (${progress.percent}%)`)
-    for (const step of progress.steps) lines.push(`- [${STEP_MARK[step.status]}] ${safe(step.text)}`)
-  }
-  // A link with a secret in it is left out, not masked: a masked link is a broken one.
-  const links = card.links.filter((link) => !isSensitiveUrl(link.url))
-  if (links.length) {
-    lines.push('', '**Links:**')
-    for (const link of links) lines.push(`- [${safe(link.label).replace(/[[\]]/g, '')}](${link.url})`)
-  }
-  return `${lines
-    .join('\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim()}\n`
+/** The Deliverables filter chips with their counts; without a session only All and Shots. */
+export function deliverableFilters(
+  d: Pick<Deliverables, 'files' | 'commits'>,
+  shotsTotal: number,
+  hasSession: boolean
+): { id: DeliverableFilter; label: string; n: number }[] {
+  const all: { id: DeliverableFilter; label: string; n: number }[] = [
+    { id: 'all', label: 'All', n: 0 },
+    { id: 'shots', label: 'Shots', n: shotsTotal },
+    { id: 'files', label: 'Files', n: d.files.length },
+    { id: 'commits', label: 'Commits', n: d.commits.length }
+  ]
+  return hasSession ? all : all.filter((x) => x.id === 'all' || x.id === 'shots')
+}
+
+/**
+ * The count on the Deliverables tab: shots, files and commits. Before the deliverables load, the
+ * session's stats stand in for them.
+ */
+export function deliverableCount(
+  d: Pick<Deliverables, 'files' | 'commits'> | null,
+  stats: Pick<SessionStats, 'fileCount' | 'commitCount'> | null | undefined,
+  shotsTotal: number,
+  hasSession: boolean
+): number {
+  if (!hasSession) return shotsTotal
+  if (d) return d.files.length + d.commits.length + shotsTotal
+  return stats ? stats.fileCount + stats.commitCount + shotsTotal : 0
 }
 
 export type AgentStrip = {
@@ -158,6 +159,20 @@ export class SheetStack<T, P = number> {
     this.entries.length = 0
     return first
   }
+}
+
+/**
+ * Shots newest first, as the Timeline and the Shots grid both draw them: the shot sheet's → goes
+ * down the list (to an older shot) wherever it was opened.
+ */
+export function shotsNewestFirst<S extends { at: number }>(shots: readonly S[]): S[] {
+  return [...shots].sort((a, b) => b.at - a.at)
+}
+
+/** The shot `delta` steps from `index` in a list of `length`, or null past either end. */
+export function shotStep(index: number, length: number, delta: number): number | null {
+  const next = index + delta
+  return next >= 0 && next < length ? next : null
 }
 
 /**

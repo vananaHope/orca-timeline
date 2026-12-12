@@ -18,6 +18,8 @@ export type Slider = {
   setPosition(percent: number): void
   position(): number
   layout(): void
+  /** Stops watching the box's size and drops a layout still waiting for its frame. */
+  dispose(): void
 }
 
 /** Clamps a slider position to 0–100. */
@@ -81,15 +83,40 @@ export function createSlider(options: SliderOptions): Slider {
       const availH = options.maxHeight?.() ?? Infinity
       scale = Math.min(availW / w, availH / hgt, 1)
     }
-    stage.style.width = `${Math.round(w * scale)}px`
-    stage.style.height = `${Math.round(hgt * scale)}px`
-    beforeImg.style.width = `${Math.round(beforeImg.naturalWidth * scale)}px`
-    afterImg.style.width = `${Math.round(afterImg.naturalWidth * scale)}px`
+    // Unchanged sizes are not written again: a write that changes nothing still costs a layout.
+    const set = (img: HTMLElement, prop: 'width' | 'height', px: number) => {
+      const value = `${Math.round(px)}px`
+      if (img.style[prop] !== value) img.style[prop] = value
+    }
+    set(stage, 'width', w * scale)
+    set(stage, 'height', hgt * scale)
+    set(beforeImg, 'width', beforeImg.naturalWidth * scale)
+    set(afterImg, 'width', afterImg.naturalWidth * scale)
   }
 
   beforeImg.addEventListener('load', layout)
   afterImg.addEventListener('load', layout)
-  if (typeof ResizeObserver !== 'undefined') new ResizeObserver(() => layout()).observe(el)
+
+  // The box's size is watched, but laid out in the next frame, never inside the observer: resizing
+  // the stage there changes the box's own height (and can bring a scrollbar that changes its width)
+  // while the observer still runs, which the browser reports as a ResizeObserver loop.
+  // Only a new width needs a new layout; the height follows from the stage.
+  let frame: number | null = null
+  let observedWidth = -1
+  const observer =
+    typeof ResizeObserver !== 'undefined'
+      ? new ResizeObserver((entries) => {
+          const width = Math.round(entries.at(-1)?.contentRect.width ?? el.clientWidth)
+          if (width === observedWidth) return
+          observedWidth = width
+          if (frame !== null) return
+          frame = requestAnimationFrame(() => {
+            frame = null
+            layout()
+          })
+        })
+      : null
+  observer?.observe(el)
 
   const fromPointer = (event: PointerEvent) => {
     const rect = stage.getBoundingClientRect()
@@ -135,7 +162,14 @@ export function createSlider(options: SliderOptions): Slider {
       apply()
     },
     position: () => percent,
-    layout
+    layout,
+    dispose() {
+      observer?.disconnect()
+      if (frame !== null) cancelAnimationFrame(frame)
+      frame = null
+      beforeImg.removeEventListener('load', layout)
+      afterImg.removeEventListener('load', layout)
+    }
   }
 }
 

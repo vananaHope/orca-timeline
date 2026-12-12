@@ -42,7 +42,6 @@ const ICONS: Record<string, string> = {
   refresh: 'M21 12a9 9 0 0 1-15.5 6.2L3 16M3 12a9 9 0 0 1 15.5-6.2L21 8M21 3v5h-5M3 21v-5h5',
   pr: 'M6 3a3 3 0 1 0 0 6a3 3 0 1 0 0-6M6 9v12M18 15a3 3 0 1 0 0 6a3 3 0 1 0 0-6M18 15V8a2 2 0 0 0-2-2h-5M13 3l-2 3l2 3',
   issue: 'M12 2a10 10 0 1 0 0 20a10 10 0 1 0 0-20M12 11a1 1 0 1 0 0 2a1 1 0 1 0 0-2',
-  link: 'M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7',
   image: 'M3 3h18v18H3zM8.5 7a1.5 1.5 0 1 0 0 3a1.5 1.5 0 1 0 0-3M21 15l-5-5L5 21',
   compare: 'M12 3v18M3 5h6v14H3zM15 5h6v14h-6z',
   expand: 'M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7',
@@ -131,14 +130,4 @@ export async function copyText(text: string): Promise<boolean> {
   area.remove()
   active?.focus?.({ preventScroll: true })
   return ok
-}
-
-/** Opens an http(s) link through Orca after a press; Orca asks the person for new hosts. */
-export async function openExternal(url: string): Promise<void> {
-  if (!/^https?:\/\//i.test(url)) return
-  try {
-    await orca.shell?.openExternal(url)
-  } catch {
-    // cancelled or unavailable: nothing to do
-  }
 }
