@@ -7,7 +7,8 @@ export type TimelineItem =
   | { kind: 'date'; key: string; label: string }
   | { kind: 'gap'; ms: number; label: string }
   | { kind: 'turn'; turn: Turn }
-  | { kind: 'fold'; id: string; count: number; role: Turn['role'] }
+  /** A run of folded turns: `+N` while closed; while `open`, a button that folds them again, drawn above them. */
+  | { kind: 'fold'; id: string; ids: string[]; count: number; role: Turn['role']; open: boolean }
   | { kind: 'shot'; shot: Shot }
 
 /** Zoom levels: gaps shorter than `gapMs` are not marked; `lines` is how much text a turn shows. */
@@ -21,7 +22,7 @@ export const ZOOM_LEVELS = [
 export type TimelineOptions = {
   now: number
   gapMs: number
-  /** Ids of folds the person opened. */
+  /** Ids of folded turns the person opened: a run stays open while any of its turns is in it. */
   expanded: ReadonlySet<string>
 }
 
@@ -33,8 +34,9 @@ function foldable(turn: Turn): boolean {
 
 /**
  * Newest first: `Now`, then a date header per day, a gap marker between events further apart than
- * `gapMs`, and runs of consecutive turns by the same speaker folded behind a `+N` after the first.
- * Turns that ask or wait on the person are never folded.
+ * `gapMs`, and runs of consecutive turns by the same speaker folded behind a `+N` after the first;
+ * an opened run keeps its fold item above its turns, to fold it again. Turns that ask or wait on
+ * the person are never folded.
  */
 export function buildTimeline(
   turns: readonly Turn[],
@@ -85,16 +87,23 @@ export function buildTimeline(
       j++
     }
     if (!run.length) continue
-    const id = `fold-${turn.id}`
-    if (options.expanded.has(id)) {
-      for (const t of run) items.push({ kind: 'turn', turn: t })
-    } else {
-      items.push({ kind: 'fold', id, count: run.length, role: turn.role })
-    }
+    // Named by its oldest turn: a new turn by the same speaker joins the run at the top and keeps it open.
+    const ids = run.map((t) => t.id)
+    const open = ids.some((id) => options.expanded.has(id))
+    items.push({ kind: 'fold', id: `fold-${ids[ids.length - 1]}`, ids, count: run.length, role: turn.role, open })
+    if (open) for (const t of run) items.push({ kind: 'turn', turn: t })
     lastAt = prevAt
     i = j
   }
   return items
+}
+
+/** Opens a folded run by adding its turns to `expanded`, or folds it again by taking them out. */
+export function toggleFold(expanded: Set<string>, fold: { ids: readonly string[]; open: boolean }): void {
+  for (const id of fold.ids) {
+    if (fold.open) expanded.delete(id)
+    else expanded.add(id)
+  }
 }
 
 export function agentName(agent: Turn['agent']): string {
