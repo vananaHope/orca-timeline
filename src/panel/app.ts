@@ -12,7 +12,17 @@ import {
   TimelineRefreshGate,
   type PanelView
 } from './refresh'
-import { agentName, buildTimeline, joinOlderPage, refreshTimeline, ZOOM_LEVELS, type TimelineItem } from './timeline'
+import { ClampRefresh, watchClamps } from './clamp'
+import { ANCHOR_ATTR, captureAnchor, isSelecting, restoreAnchor } from './scroll'
+import {
+  agentName,
+  buildTimeline,
+  joinOlderPage,
+  refreshTimeline,
+  toggleFold,
+  ZOOM_LEVELS,
+  type TimelineItem
+} from './timeline'
 
 type State = {
   tab: 'timeline' | 'shots'
@@ -68,8 +78,15 @@ const state: State = {
   toast: null
 }
 
-const app = h('div', { id: 'app' })
+// The scroll box stays in the page across redraws: taking it out would reset its scroll position.
+const head = h('div', { class: 'chrome' })
 const body = h('div', { class: 'body' })
+const foot = h('div', { class: 'chrome' })
+const app = h('div', { id: 'app' }, head, body, foot)
+/** The attribute naming a control across redraws, to give its focus back. */
+const FOCUS_ATTR = 'data-focus'
+/** The timeline item the person just pressed: the next redraw keeps it where it was on screen. */
+let pinKey: string | null = null
 let toastTimer: ReturnType<typeof setTimeout> | undefined
 
 function message(error: unknown): string {
@@ -280,6 +297,12 @@ async function jump(workspaceId: string, terminalId: string | null) {
   } catch (error) {
     toast(`Could not switch: ${message(error)}`)
   }
+}
+
+/** Redraws keeping the pressed item `key` where it is on screen. */
+function redrawAt(key: string) {
+  pinKey = key
+  render()
 }
 
 // ---------- drawing ----------
@@ -555,71 +578,121 @@ function timelineItem(item: TimelineItem) {
   const level = ZOOM_LEVELS[state.zoom]!
   switch (item.kind) {
     case 'now':
-      return h('li', { class: 'now' }, h('span', { class: 'dot' }), 'Now')
+      return h('li', { class: 'now', [ANCHOR_ATTR]: 'now' }, h('span', { class: 'dot' }), 'Now')
     case 'date':
       return h('li', { class: 'date' }, item.label)
     case 'gap':
       return h('li', { class: 'gap', title: 'No activity' }, wave(), item.label)
-    case 'fold':
+    case 'fold': {
+      const key = `fold:${item.id}`
       return h(
         'li',
-        null,
+        { class: 'fold-row', [ANCHOR_ATTR]: key },
         h(
           'button',
           {
-            class: 'fold',
-            title: 'Show the folded turns',
+            type: 'button',
+            class: `fold ${item.open ? 'open' : ''}`,
+            title: item.open ? 'Fold these turns again' : 'Show the folded turns',
+            'aria-expanded': String(item.open),
+            [FOCUS_ATTR]: key,
             on: {
               click: () => {
-                state.expanded.add(item.id)
-                render()
+                toggleFold(state.expanded, item)
+                redrawAt(key)
               }
             }
           },
-          `+${item.count}`
+          item.open ? `Hide ${item.count}` : `+${item.count}`
         )
       )
+    }
     case 'shot':
-      return h('li', { class: 'shot' }, h('span', { class: 'dot' }), shotCard(item.shot, level.thumb))
+      return h(
+        'li',
+        { class: 'shot', [ANCHOR_ATTR]: `shot:${item.shot.id}` },
+        h('span', { class: 'dot' }),
+        shotCard(item.shot, level.thumb)
+      )
     case 'turn': {
       const t = item.turn
+      const key = `turn:${t.id}`
       const who = t.role === 'user' ? 'You' : agentName(t.agent)
       const open = state.openTurns.has(t.id)
+      const setOpen = (next: boolean) => {
+        if (next) state.openTurns.add(t.id)
+        else state.openTurns.delete(t.id)
+        redrawAt(key)
+      }
+      // Only a shortened text opens; a drag that selects text to copy toggles nothing.
+      const toggle = () => {
+        if (isSelecting(window.getSelection())) return
+        if (open || isClamped(text)) setOpen(!open)
+      }
       const text = h(
         'div',
         {
           class: `turn-text ${open ? 'open' : ''}`,
           style: open ? '' : `-webkit-line-clamp: ${level.lines}`,
           tabIndex: 0,
-          title: open ? 'Click to fold' : 'Click to read all',
+          'aria-expanded': String(open),
+          [FOCUS_ATTR]: key,
           on: {
-            click: () => {
-              if (open) state.openTurns.delete(t.id)
-              else state.openTurns.add(t.id)
-              render()
+            click: toggle,
+            keydown: (event: KeyboardEvent) => {
+              if (event.key !== 'Enter' && event.key !== ' ') return
+              event.preventDefault()
+              toggle()
             }
           }
         },
         t.text || (t.tools.length ? 'Working…' : '')
       )
+      const hidden = open ? 0 : t.tools.length - 5
       const tools = t.tools.length
         ? h(
             'div',
             { class: 'tools' },
-            t.tools.slice(0, 5).map((name) => h('span', { class: 'chip' }, name)),
-            t.tools.length > 5 ? h('span', { class: 'chip' }, `+${t.tools.length - 5}`) : null
+            (open ? t.tools : t.tools.slice(0, 5)).map((name) => h('span', { class: 'chip' }, name)),
+            hidden > 0
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    class: 'chip more-tools',
+                    title: 'Show every tool',
+                    on: { click: () => setOpen(true) }
+                  },
+                  `+${hidden}`
+                )
+              : null
           )
         : null
       return h(
         'li',
-        { class: `turn ${t.role} ${t.role === 'assistant' ? t.agent : ''} ${t.state ?? ''}` },
+        {
+          class: `turn ${t.role} ${t.role === 'assistant' ? t.agent : ''} ${t.state ?? ''} ${open ? 'open' : ''}`,
+          [ANCHOR_ATTR]: key
+        },
         h('span', { class: 'dot' }),
         h(
           'div',
           { class: 'turn-head' },
           h('span', { class: 'who' }, who),
           h('time', null, clock(t.at)),
-          t.state ? h('span', { class: 'flag' }, t.state) : null
+          t.state ? h('span', { class: 'flag' }, t.state) : null,
+          h(
+            'button',
+            {
+              type: 'button',
+              class: 'turn-toggle',
+              tabIndex: -1,
+              title: open ? 'Fold this turn' : 'Read the whole turn',
+              on: { click: () => setOpen(!open) }
+            },
+            open ? 'Less' : 'More',
+            icon('chevron', 12)
+          )
         ),
         text,
         state.zoom > 0 ? tools : null
@@ -627,6 +700,22 @@ function timelineItem(item: TimelineItem) {
     }
   }
 }
+
+/** The text is cut by its line clamp: there is more to read. */
+function isClamped(el: HTMLElement): boolean {
+  return el.scrollHeight > el.clientHeight + 1
+}
+
+/** Marks turns whose text is cut, so only they look and act openable; the scroll position stays. */
+function markClamped() {
+  const top = body.scrollTop
+  for (const el of body.querySelectorAll<HTMLElement>('.turn-text:not(.open)'))
+    el.closest('li')?.classList.toggle('clamped', isClamped(el))
+  if (body.scrollTop !== top) body.scrollTop = top
+}
+
+/** A width change or showing again cuts texts anew without any redraw: measure them again then. */
+const clamps = new ClampRefresh((run) => requestAnimationFrame(run), markClamped)
 
 function timelineView() {
   if (!state.workspace) {
@@ -931,24 +1020,40 @@ function compareBar() {
   )
 }
 
+/** The control that has focus, by its `data-focus` key or else its title, to give it back after a redraw. */
+function focusedControl(): { key: string } | { title: string } | null {
+  const el = document.activeElement
+  if (!(el instanceof HTMLElement) || !app.contains(el)) return null
+  const key = el.closest(`[${FOCUS_ATTR}]`)?.getAttribute(FOCUS_ATTR)
+  if (key) return { key }
+  const title = el.getAttribute('title')
+  return title ? { title } : null
+}
+
+/** Focuses the same control again without scrolling: a title that now names several controls is skipped. */
+function refocus(control: { key: string } | { title: string } | null) {
+  if (!control) return
+  const [attr, value] = 'key' in control ? [FOCUS_ATTR, control.key] : ['title', control.title]
+  const found = [...app.querySelectorAll<HTMLElement>(`[${attr}]`)].filter((el) => el.getAttribute(attr) === value)
+  if (found.length === 1 && document.activeElement !== found[0]) found[0]!.focus({ preventScroll: true })
+}
+
 export function render(): void {
-  const scroll = body.scrollTop
-  const focusedTitle = (document.activeElement as HTMLElement | null)?.getAttribute?.('title')
+  const anchor = captureAnchor(body, pinKey)
+  pinKey = null
+  const focused = focusedControl()
   let content: Node
   if (state.loading) content = h('div', { class: 'empty' }, 'Loading…')
   else if (state.view === 'active') content = activeView()
   else if (state.tab === 'shots') content = shotsView()
   else content = timelineView()
+  head.replaceChildren(topBar(), state.view === 'session' ? sessionPicker() : '')
   body.replaceChildren(state.error ? h('div', { class: 'notice', role: 'alert' }, state.error) : '', content)
-  app.replaceChildren(
-    topBar(),
-    state.view === 'session' ? sessionPicker() : '',
-    body,
-    compareBar() ?? '',
-    state.toast ? h('div', { class: 'toast', role: 'status' }, state.toast) : ''
-  )
-  body.scrollTop = scroll
-  if (focusedTitle) (app.querySelector(`[title="${CSS.escape(focusedTitle)}"]`) as HTMLElement | null)?.focus()
+  foot.replaceChildren(compareBar() ?? '', state.toast ? h('div', { class: 'toast', role: 'status' }, state.toast) : '')
+  markClamped()
+  clamps.drew(body.clientWidth)
+  restoreAnchor(body, anchor)
+  refocus(focused)
 }
 
 export function start(): void {
@@ -982,6 +1087,10 @@ export function start(): void {
   document.addEventListener('visibilitychange', viewChanged)
   window.addEventListener('resize', viewChanged)
   window.addEventListener('focus', viewChanged)
+  const stopClamps = watchClamps(body, clamps)
+  window.addEventListener('pagehide', (event) => {
+    if (!event.persisted) stopClamps()
+  })
   void loadSessions()
   void loadActive()
 }

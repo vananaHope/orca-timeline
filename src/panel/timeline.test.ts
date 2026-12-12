@@ -10,7 +10,7 @@ import {
   TimelineRefreshGate,
   type PanelView
 } from './refresh'
-import { buildTimeline, joinOlderPage, mergeTurnPages, refreshTimeline } from './timeline'
+import { buildTimeline, joinOlderPage, mergeTurnPages, refreshTimeline, toggleFold } from './timeline'
 
 const BASE = new Date(2026, 11, 12, 9, 0).getTime()
 const min = (m: number) => BASE + m * 60_000
@@ -42,7 +42,13 @@ const shot: Shot = {
 
 function kinds(items: ReturnType<typeof buildTimeline>): string[] {
   return items.map((i) =>
-    i.kind === 'turn' ? i.turn.id : i.kind === 'fold' ? `+${i.count}` : i.kind === 'gap' ? `gap${i.label}` : i.kind
+    i.kind === 'turn'
+      ? i.turn.id
+      : i.kind === 'fold'
+        ? `${i.open ? '-' : '+'}${i.count}`
+        : i.kind === 'gap'
+          ? `gap${i.label}`
+          : i.kind
   )
 }
 
@@ -56,8 +62,28 @@ test('timeline: consecutive turns of one speaker fold behind +N and open on dema
   const turns = [turn(0, 'user', 0), turn(1, 'assistant', 1), turn(2, 'assistant', 2), turn(3, 'assistant', 3)]
   const folded = buildTimeline(turns, [], { now: min(5), gapMs: 60 * 60_000, expanded: new Set() })
   assert.deepEqual(kinds(folded), ['now', 'date', 't3', '+2', 't0'])
-  const open = buildTimeline(turns, [], { now: min(5), gapMs: 60 * 60_000, expanded: new Set(['fold-t3']) })
-  assert.deepEqual(kinds(open), ['now', 'date', 't3', 't2', 't1', 't0'])
+  const expanded = new Set<string>()
+  const fold = folded.find((i) => i.kind === 'fold')!
+  assert.equal(fold.kind === 'fold' && fold.id, 'fold-t1', 'named by its oldest turn')
+  if (fold.kind === 'fold') toggleFold(expanded, fold)
+  const open = buildTimeline(turns, [], { now: min(5), gapMs: 60 * 60_000, expanded })
+  assert.deepEqual(kinds(open), ['now', 'date', 't3', '-2', 't2', 't1', 't0'], 'the fold stays above, to fold again')
+  const again = open.find((i) => i.kind === 'fold')!
+  if (again.kind === 'fold') toggleFold(expanded, again)
+  assert.equal(expanded.size, 0)
+  assert.deepEqual(kinds(buildTimeline(turns, [], { now: min(5), gapMs: 60 * 60_000, expanded })), kinds(folded))
+})
+
+test('timeline: an opened run stays open when the same speaker adds a turn on top', () => {
+  const turns = [turn(0, 'user', 0), turn(1, 'assistant', 1), turn(2, 'assistant', 2), turn(3, 'assistant', 3)]
+  const expanded = new Set<string>()
+  const fold = buildTimeline(turns, [], { now: min(5), gapMs: 60 * 60_000, expanded }).find((i) => i.kind === 'fold')!
+  if (fold.kind === 'fold') toggleFold(expanded, fold)
+  const grown = [...turns, turn(4, 'assistant', 4)]
+  const items = buildTimeline(grown, [], { now: min(6), gapMs: 60 * 60_000, expanded })
+  assert.deepEqual(kinds(items), ['now', 'date', 't4', '-3', 't3', 't2', 't1', 't0'])
+  const again = items.find((i) => i.kind === 'fold')!
+  assert.equal(again.kind === 'fold' && again.id, 'fold-t1', 'same fold, same key for focus and scroll')
 })
 
 test('timeline: a turn that asks or waits is never folded away', () => {

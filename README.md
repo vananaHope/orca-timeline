@@ -13,7 +13,9 @@ pull request and issue badges, shared links, and screenshots you can compare bef
     the time they appeared. Refresh it by hand at any time.
   - **Timeline**: `Now` and date headers, a vertical line, wavy markers for long gaps (`(1h 2m)`), `You` /
     `Claude` / `Codex` / `Antigravity` turns with the tools they called, questions and waits highlighted in red,
-    runs of turns folded behind `+N`, and screenshot cards in place. `-` / `+` zoom changes how much detail shows.
+    runs of turns folded behind `+N` (`Hide N` folds them again), and screenshot cards in place. A shortened turn
+    opens in place with a click or `More` and folds with `Less`; selecting its text to copy toggles nothing, and
+    redraws keep the scroll position. `-` / `+` zoom changes how much detail shows.
   - **Shots** tab: every screenshot of the workspace; pick two for an inline before/after slider or a large tab.
   - **All active (N)**: running agents of every workspace; click one to jump to its terminal or workspace.
 - **Shot Compare editor**: a large before/after slider (drag, or `←` / `→`, Shift for bigger steps) with time
