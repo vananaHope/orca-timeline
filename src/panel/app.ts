@@ -30,7 +30,7 @@ import {
   type PanelView
 } from './refresh'
 import { ClampRefresh, watchClamps } from './clamp'
-import { previewText } from './markdown'
+import { foldedPreview, type FoldedPreview } from './markdown'
 import { richText } from './rich'
 import { ANCHOR_ATTR, captureAnchor, isSelecting, restoreAnchor, type ScrollAnchor } from './scroll'
 import {
@@ -55,6 +55,7 @@ import {
   screenshotRule,
   settledDraft,
   SheetStack,
+  shotsNewestFirst,
   shotStep,
   statsLine,
   type DeliverableFilter
@@ -997,9 +998,9 @@ function timelineItem(item: TimelineItem) {
   }
 }
 
-/** The timeline's shots, oldest first as it draws them: what ← / → step through. */
+/** The timeline's shots in the order it draws them: what ← / → step through. */
 function timelineShots(): Shot[] {
-  return [...(state.timeline?.shots ?? [])].sort((a, b) => a.at - b.at)
+  return shotsNewestFirst(state.timeline?.shots ?? [])
 }
 
 function commitRow(commit: CommitRef) {
@@ -1041,10 +1042,12 @@ function turnRow(t: Turn) {
     else state.openTurns.delete(t.id)
     redrawAt(key)
   }
-  // Only a shortened text opens; a drag that selects text to copy toggles nothing.
+  const folded = t.text && !open ? previewOf(t.text) : null
+  // Only a shortened text opens (cut by its clamp, or with more than its preview shows); a drag
+  // that selects text to copy toggles nothing.
   const toggle = () => {
     if (isSelecting(window.getSelection())) return
-    if (open || isClamped(text)) setOpen(!open)
+    if (open || hasMore(text)) setOpen(!open)
   }
   const placeholder = t.tools.length ? `Used ${t.tools.slice(0, 3).join(', ')}${t.tools.length > 3 ? '…' : ''}` : ''
   const text = h(
@@ -1054,6 +1057,7 @@ function turnRow(t: Turn) {
       style: open ? '' : `-webkit-line-clamp: ${level.lines}`,
       tabIndex: 0,
       'aria-expanded': String(open),
+      'data-more': folded?.more ? '1' : null,
       [FOCUS_ATTR]: key,
       on: {
         click: toggle,
@@ -1064,7 +1068,7 @@ function turnRow(t: Turn) {
         }
       }
     },
-    t.text ? (open ? richText(t.text) : previewOf(t.text)) : placeholder
+    t.text ? (open ? richText(t.text) : folded!.text) : placeholder
   )
   const tools =
     open && t.tools.length
@@ -1077,7 +1081,7 @@ function turnRow(t: Turn) {
   return h(
     'li',
     {
-      class: `row turn ${t.role} ${t.role === 'assistant' ? t.agent : ''} ${t.state ?? ''} ${open ? 'open' : ''}`,
+      class: `row turn ${t.role} ${t.role === 'assistant' ? t.agent : ''} ${t.state ?? ''} ${open ? 'open' : ''} ${folded?.more ? 'clamped' : ''}`,
       [ANCHOR_ATTR]: key
     },
     h('time', { class: 't' }, clock(t.at)),
@@ -1087,12 +1091,12 @@ function turnRow(t: Turn) {
 }
 
 /** A turn's folded preview, kept per text: a redraw does not parse every turn again. */
-const previews = new Map<string, string>()
-function previewOf(text: string): string {
+const previews = new Map<string, FoldedPreview>()
+function previewOf(text: string): FoldedPreview {
   let shown = previews.get(text)
   if (shown === undefined) {
     if (previews.size >= 500) previews.clear()
-    shown = previewText(text)
+    shown = foldedPreview(text)
     previews.set(text, shown)
   }
   return shown
@@ -1103,11 +1107,16 @@ function isClamped(el: HTMLElement): boolean {
   return el.scrollHeight > el.clientHeight + 1
 }
 
-/** Marks turns whose text is cut, so only they look and act openable; the scroll position stays. */
+/** A folded text opens: its clamp cuts it, or its preview leaves out code, paragraphs or links. */
+function hasMore(el: HTMLElement): boolean {
+  return el.dataset.more === '1' || isClamped(el)
+}
+
+/** Marks turns with more to read, so only they look and act openable; the scroll position stays. */
 function markClamped() {
   const top = body.scrollTop
   for (const el of body.querySelectorAll<HTMLElement>('.turn-text:not(.open)'))
-    el.closest('li')?.classList.toggle('clamped', isClamped(el))
+    el.closest('li')?.classList.toggle('clamped', hasMore(el))
   if (body.scrollTop !== top) body.scrollTop = top
 }
 

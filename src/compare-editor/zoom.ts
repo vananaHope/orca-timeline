@@ -8,11 +8,14 @@ export function fitScale(image: { width: number; height: number }, box: { width:
   return Math.min(1, box.width / image.width, box.height / image.height)
 }
 
-/** The next step above (`1`) or below (`-1`) `scale`; the ends stay where they are. */
+/**
+ * The next step above (`1`) or below (`-1`) `scale`. Past either end the scale stays: − never
+ * enlarges a fit smaller than the smallest step, and + never shrinks one larger than the largest.
+ */
 export function nextZoom(scale: number, direction: 1 | -1): number {
   const eps = 1e-6
-  if (direction > 0) return ZOOM_STEPS.find((z) => z > scale + eps) ?? ZOOM_STEPS.at(-1)!
-  return [...ZOOM_STEPS].reverse().find((z) => z < scale - eps) ?? ZOOM_STEPS[0]
+  if (direction > 0) return ZOOM_STEPS.find((z) => z > scale + eps) ?? Math.max(scale, ZOOM_STEPS.at(-1)!)
+  return [...ZOOM_STEPS].reverse().find((z) => z < scale - eps) ?? Math.min(scale, ZOOM_STEPS[0])
 }
 
 /** `75%`. */

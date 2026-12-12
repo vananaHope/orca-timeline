@@ -161,6 +161,14 @@ export class SheetStack<T, P = number> {
   }
 }
 
+/**
+ * Shots newest first, as the Timeline and the Shots grid both draw them: the shot sheet's → goes
+ * down the list (to an older shot) wherever it was opened.
+ */
+export function shotsNewestFirst<S extends { at: number }>(shots: readonly S[]): S[] {
+  return [...shots].sort((a, b) => b.at - a.at)
+}
+
 /** The shot `delta` steps from `index` in a list of `length`, or null past either end. */
 export function shotStep(index: number, length: number, delta: number): number | null {
   const next = index + delta

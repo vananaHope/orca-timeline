@@ -171,39 +171,59 @@ export function plainInline(parts: readonly Inline[]): string {
   return parts.map((p) => p.text).join('')
 }
 
+/** A turn's folded preview, and whether opening the turn shows more than the preview can. */
+export type FoldedPreview = { text: string; more: boolean }
+
 /**
  * A turn's folded preview: its text without Markdown marks, one line per paragraph line, heading
  * or list item, blank lines and code dropped (code stays only when there is nothing else).
+ * `more` is set when the preview leaves something out or flattens it (a code block, paragraphs run
+ * together, a quote, table or rule, a link's address), so the turn stays openable even when the
+ * shortened preview fits on screen.
  */
-export function previewText(text: string): string {
+export function foldedPreview(text: string): FoldedPreview {
   const blocks = parseBlocks(text)
   const lines: string[] = []
+  let linked = false
+  const plain = (parts: readonly Inline[]) => {
+    if (parts.some((p) => p.kind === 'link')) linked = true
+    return plainInline(parts)
+  }
   for (const block of blocks) {
     switch (block.kind) {
       case 'heading':
-        lines.push(plainInline(block.inline))
+        lines.push(plain(block.inline))
         break
       case 'paragraph':
       case 'quote':
-        for (const line of block.lines) lines.push(plainInline(line))
+        for (const line of block.lines) lines.push(plain(line))
         break
       case 'list':
         for (const item of block.items) {
           const [first = [], ...rest] = item.lines
-          lines.push(`${'  '.repeat(item.depth)}${item.marker} ${plainInline(first)}`)
-          for (const line of rest) lines.push(`${'  '.repeat(item.depth)}  ${plainInline(line)}`)
+          lines.push(`${'  '.repeat(item.depth)}${item.marker} ${plain(first)}`)
+          for (const line of rest) lines.push(`${'  '.repeat(item.depth)}  ${plain(line)}`)
         }
         break
       case 'table':
-        for (const row of block.rows) lines.push(row.map(plainInline).join(' · '))
+        for (const row of block.rows) lines.push(row.map(plain).join(' · '))
         break
       case 'code':
       case 'rule':
         break
     }
   }
+  const more =
+    linked ||
+    blocks.length > 1 ||
+    blocks.some((b) => b.kind === 'code' || b.kind === 'quote' || b.kind === 'table' || b.kind === 'rule')
   const shown = lines.map((l) => l.replace(/[ \t]+$/, '')).filter((l) => l.trim())
-  if (shown.length) return shown.join('\n')
+  if (shown.length) return { text: shown.join('\n'), more }
   const code = blocks.flatMap((b) => (b.kind === 'code' ? b.text.split('\n') : [])).filter((l) => l.trim())
-  return code.length ? code.join('\n') : text.trim()
+  return { text: code.length ? code.join('\n') : text.trim(), more }
+}
+
+/** The folded preview's text alone. */
+export function previewText(text: string): string {
+  return foldedPreview(text).text
 }

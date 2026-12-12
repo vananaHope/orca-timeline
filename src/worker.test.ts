@@ -1,7 +1,7 @@
 // Runs the worker's activate(orca) over Orca's mock host, with fixture transcripts and a fake Haiku.
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync } from 'node:fs'
 import { join } from 'node:path'
-import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
 import type { JsonValue } from 'orca'
 import { ANSWER_BUDGET_BYTES, jsonBytes } from './budget.ts'
 import type { ClaudeRunner } from './exec.ts'
@@ -28,6 +28,7 @@ function setup(
     storage?: Record<string, JsonValue>
     git?: GitRunner
     entries?: (ws: string) => unknown[]
+    results?: Record<string, unknown>
   } = {}
 ) {
   const box = sandbox()
@@ -104,7 +105,8 @@ function setup(
       'editor.open': { opened: true },
       'statusBar.update': { ok: true },
       'terminal.focus': { focused: true },
-      'workspace.open': { opened: true }
+      'workspace.open': { opened: true },
+      ...options.results
     }
   })
   return { box, ws, screenshots, host, worker, prompts }
@@ -324,6 +326,34 @@ test('worker: one shot opens large in a tab by token; only that shot is read, on
     assert.match(String(await worker.command('session-timeline.cleanupCompare')), /removed 2/)
     await assert.rejects(worker.request('compare.resolve', { token }), /expired/)
     assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    box.dispose()
+  }
+})
+
+test('worker: a compare file whose record in storage fails is removed at once', async () => {
+  const {
+    box,
+    ws,
+    host,
+    worker: w
+  } = setup({
+    results: {
+      'storage.set': () => {
+        throw hostError('unavailable', 'storage is full')
+      }
+    }
+  })
+  const worker = await mountWorker({ default: w.activate, deactivate: w.deactivate }, { host })
+  try {
+    await worker.request('sessions.list')
+    const { shots } = await worker.request('shots.list', { key: 'claude:s1' })
+    await assert.rejects(worker.request('compare.open', { before: shots[0]!.id }), /storage is full/)
+    const folder = join(ws, '.session-timeline')
+    const left = existsSync(folder) ? readdirSync(folder).filter((name) => name.endsWith('.shotcompare.json')) : []
+    assert.deepEqual(left, [], 'no compare file is left behind')
+    assert.equal(host.callsOf('editor.open').length, 0, 'nothing is opened')
   } finally {
     await worker.deactivate()
     box.dispose()

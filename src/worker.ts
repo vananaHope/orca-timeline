@@ -554,8 +554,14 @@ export function createWorker(deps: WorkerDeps) {
         // The worker began to stop while this request waited: its last cleanup may have run already.
         if (closing) throw hostError('unavailable', 'Session Timeline is stopping: open the comparison again')
         const file = writeCompareFile(workspacePath, buildDescriptor(token), deps.now(), deps.env.platform)
-        const stored = ownedFiles(await orca.storage.get(COMPARE_FILES_KEY))
-        await orca.storage.set(COMPARE_FILES_KEY, [...stored, file])
+        try {
+          const stored = ownedFiles(await orca.storage.get(COMPARE_FILES_KEY))
+          await orca.storage.set(COMPARE_FILES_KEY, [...stored, file])
+        } catch (error) {
+          // Not recorded, so no later cleanup would find it: the file goes now.
+          removeCompareFiles([file], deps.env.platform)
+          throw error
+        }
         // Older files go, the newest few stay: another tab may still be opening one of them.
         await removeOwnedNow(KEEP_COMPARE_FILES)
         return file
