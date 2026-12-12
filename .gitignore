@@ -1,0 +1,9 @@
+node_modules/
+.orca/
+.local/
+.scratch/
+dist/
+coverage/
+*.log
+.DS_Store
+Thumbs.db
