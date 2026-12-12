@@ -1,6 +1,7 @@
 // What the worker knows of the local bots, from the read-only `orca bot` commands: a bot home's
 // chats, the workers a chat started and where they work, and every bot's questions and workers.
 import {
+  botHomeOf,
   botQuestion,
   chatWorkers,
   nextCursor,
@@ -276,14 +277,20 @@ export class BotCenter {
       }
     }
     const rows = await this.deps.rows()
-    // Each bot's home in Orca's sidebar, by the id (or name) in its `bot.json`: only a home on
-    // this computer, never a paired host's folder that only looks like one.
+    // Each bot's home in Orca's sidebar, by the id (or name) in its `bot.json`, read as `botHomeOf`
+    // reads the focused workspace: a folder under `~/.orca/bots/` or any other local folder whose
+    // own checked `bot.json` names the bot. Only a home on this computer, never a paired host's
+    // folder that only looks like one.
     const homes = new Map<string, WorkspaceListRow>()
     for (const row of rows) {
-      if (!isLocalHost(row.hostId) || !row.path || !isBotPath(row.path)) continue
-      const home = readBotJson(row.path, this.deps.platform)
-      if (home?.id) homes.set(`id:${home.id}`, row)
-      if (home?.name) homes.set(`name:${home.name}`, row)
+      if (!isLocalHost(row.hostId) || !row.path) continue
+      const home = isBotPath(row.path)
+        ? readBotJson(row.path, this.deps.platform)
+        : row.kind === 'folder'
+          ? botHomeOf(row.path, this.deps.platform)
+          : null
+      if (home?.id && !homes.has(`id:${home.id}`)) homes.set(`id:${home.id}`, row)
+      if (home?.name && !homes.has(`name:${home.name}`)) homes.set(`name:${home.name}`, row)
     }
     const statuses: BotStatusRow[] = []
     const questions: BotQuestion[] = []
@@ -437,7 +444,20 @@ export function botsSignature(overview: BotsOverview | null): string | null {
     needsYou: overview.questionsTotal,
     truncated: overview.questionsTruncated,
     workers: liveWorkers(overview),
-    questions: overview.questions.map((q) => [q.bot, q.item, q.eventId, q.since])
+    questions: overview.questions.map((q) => [q.bot, q.item, q.eventId, q.since]),
+    // Each worker as the Bots & Workers tab shows it: one replaced by another, or changing its
+    // state, workspace or pull request, is a change even when the counts stay the same.
+    shown: overview.workers.map((w) => [
+      w.id,
+      w.bot,
+      w.title,
+      w.state,
+      w.live,
+      w.workspaceId,
+      w.workspaceName,
+      w.branch,
+      w.prUrl
+    ])
   })
 }
 

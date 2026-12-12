@@ -36,6 +36,10 @@ export type ParsedTranscript = {
   turns: Turn[]
   links: LinkRef[]
   references: IssueRef[]
+  /**
+   * Images the session mentioned, one entry per mention time (oldest first for each path): a
+   * worker session reused for another dispatch that saves to the same path again keeps both.
+   */
   imagePaths: { path: string; at: number }[]
   /**
    * The Orca dispatches this session was given, from the worker preamble of its prompts
@@ -139,6 +143,9 @@ export function parseTranscriptFile(
 }
 
 const MAX_DISPATCHES = 50
+/** Image paths a transcript keeps, and the mention times it keeps for each. */
+const MAX_IMAGES = 2000
+const MAX_IMAGE_MENTIONS = 20
 const ID = 'ctx_[\\w-]{1,64}'
 const TASK = 'task_[\\w-]{1,64}'
 /** Where Orca's worker preamble opens a prompt: its first lines, before the task. */
@@ -264,7 +271,8 @@ export class TurnBuilder {
   private readonly idCounts = new Map<string, number>()
   private readonly links = new LinkCollector()
   private readonly refs: IssueRef[] = []
-  private readonly images = new Map<string, number>()
+  /** Each mentioned image path with the times it was mentioned, oldest first. */
+  private readonly images = new Map<string, number[]>()
   private current: (Turn & { texts: string[]; moreTools: number }) | null = null
   private readonly progress = new ProgressTracker()
   private readonly files = new Map<string, FileTouch & { at: number }>()
@@ -508,17 +516,33 @@ export class TurnBuilder {
   toolText(text: string, at: number) {
     if (!text) return
     this.touch(at)
-    for (const path of findImagePaths(text)) if (!this.images.has(path)) this.images.set(path, at)
+    for (const path of findImagePaths(text)) this.noteImage(path, at)
     for (const ref of findReferences(text)) if (ref.url) this.refs.push(ref)
     for (const m of text.matchAll(/\bhttps?:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(?:pull|issues)\/\d+\b/gi)) {
       this.links.add(m[0], at)
     }
   }
 
+  /**
+   * One mention of an image: kept with its time, not only the first, so each dispatch of a reused
+   * session finds its own. At most `MAX_IMAGE_MENTIONS` times a path (the newest replaces the last
+   * when full) and `MAX_IMAGES` paths.
+   */
+  private noteImage(path: string, at: number) {
+    const times = this.images.get(path)
+    if (!times) {
+      if (this.images.size < MAX_IMAGES) this.images.set(path, [at])
+      return
+    }
+    if (times.includes(at)) return
+    if (times.length < MAX_IMAGE_MENTIONS) times.push(at)
+    else times[times.length - 1] = Math.max(times[times.length - 1]!, at)
+  }
+
   private scan(text: string, at: number) {
     this.links.add(text, at)
     this.refs.push(...findReferences(text))
-    for (const path of findImagePaths(text)) if (!this.images.has(path)) this.images.set(path, at)
+    for (const path of findImagePaths(text)) this.noteImage(path, at)
   }
 
   finish(base: {
@@ -547,7 +571,7 @@ export class TurnBuilder {
       turns: this.turns,
       links: this.links.list(),
       references: mergeReferences(this.refs),
-      imagePaths: [...this.images].map(([path, at]) => ({ path, at })),
+      imagePaths: [...this.images].flatMap(([path, times]) => times.map((at) => ({ path, at }))),
       dispatches: this.dispatches,
       userPromptCount: this.userPromptCount,
       promptTimes: this.promptTimes,

@@ -927,3 +927,116 @@ test('bot mode: a focus change announced while the last focus read waits on work
     box.dispose()
   }
 })
+
+/** A worker session handed one dispatch, then another, mentioning the same screenshot path under each. */
+function reusedSession(cwd: string, first: { dispatch: string; at: number }, second: { dispatch: string; at: number }) {
+  const base = { cwd, sessionId: 'w1', isSidechain: false, userType: 'external' }
+  const prompt = (minutes: number, dispatch: string, task: string) => ({
+    ...base,
+    type: 'user',
+    timestamp: iso(minutes),
+    message: { role: 'user', content: workerPreamble('Take the screenshot.', dispatch, task) }
+  })
+  const saved = (minutes: number) => ({
+    ...base,
+    type: 'assistant',
+    timestamp: iso(minutes),
+    message: { role: 'assistant', content: [{ type: 'text', text: 'Saved screenshot to shots/reused.png' }] }
+  })
+  return [
+    prompt(first.at, first.dispatch, 'task_0000000000b1'),
+    saved(first.at + 2),
+    prompt(second.at, second.dispatch, 'task_0000000000b2'),
+    saved(second.at + 2)
+  ]
+}
+
+test('bot mode: a reused worker session keeps each dispatch’s mention of a path, and a file written again is the later one’s', async () => {
+  const other = 'ctx_0000000000ee'
+  // Another dispatch used the session first; this chat's dispatch saved to the same path later.
+  {
+    const { box, wsWorker, host, worker: w } = setup()
+    writeClaude(
+      box.env,
+      wsWorker,
+      'w1',
+      reusedSession(wsWorker, { dispatch: other, at: 3 }, { dispatch: WORKER_DISPATCH, at: 8 })
+    )
+    const file = write(join(wsWorker, 'shots', 'reused.png'), png())
+    utimesSync(file, new Date(T0 + 9 * 60_000), new Date(T0 + 9 * 60_000))
+    const worker = await mountWorker({ default: w.activate, deactivate: w.deactivate }, { host })
+    try {
+      await worker.request('sessions.list')
+      const shots = (await worker.request('shots.list', { key: 'claude:chat-session' })).shots
+      const reused = shots.find((s) => s.fileName === 'reused.png')
+      assert.ok(reused, 'the later dispatch’s own mention lists it')
+      assert.equal(reused.at, T0 + 10 * 60_000, 'at the time this dispatch mentioned it, not the first mention')
+    } finally {
+      await worker.deactivate()
+      box.dispose()
+    }
+  }
+  // This chat's dispatch saved first; another dispatch wrote the file again after it ended.
+  {
+    const { box, wsWorker, host, worker: w } = setup()
+    writeClaude(
+      box.env,
+      wsWorker,
+      'w1',
+      reusedSession(wsWorker, { dispatch: WORKER_DISPATCH, at: 3 }, { dispatch: other, at: 15 })
+    )
+    const file = write(join(wsWorker, 'shots', 'reused.png'), png())
+    utimesSync(file, new Date(T0 + 16 * 60_000), new Date(T0 + 16 * 60_000))
+    const worker = await mountWorker({ default: w.activate, deactivate: w.deactivate }, { host })
+    try {
+      await worker.request('sessions.list')
+      const names = (await worker.request('shots.list', { key: 'claude:chat-session' })).shots.map((s) => s.fileName)
+      assert.ok(!names.includes('reused.png'), `written again after this dispatch ended: ${names.join(', ')}`)
+    } finally {
+      await worker.deactivate()
+      box.dispose()
+    }
+  }
+})
+
+test('bot mode: a bot home outside ~/.orca/bots, a local folder with its own bot.json, is the bot’s home', async () => {
+  const { box, rows, host, worker: w } = setup({ needsYou: true })
+  const custom = join(box.root, 'my-bots', 'helper-home')
+  write(join(custom, 'bot.json'), JSON.stringify({ id: BOT_ID, name: 'Helper Bot', agent: 'claude' }))
+  // A worktree that holds a bot.json too is a code checkout, never taken for the home.
+  const checkout = join(box.root, 'checkout-with-bot-json')
+  write(join(checkout, 'bot.json'), JSON.stringify({ id: BOT_ID, name: 'Helper Bot', agent: 'claude' }))
+  host.respond('workspace.list', {
+    workspaces: [
+      {
+        id: 'wl-checkout',
+        kind: 'worktree',
+        name: 'checkout',
+        project: 'x',
+        path: checkout,
+        branch: 'main',
+        hostId: 'local'
+      },
+      ...rows.filter((r) => r.id !== 'wl-bot'),
+      {
+        id: 'wl-custom',
+        kind: 'folder',
+        name: 'helper-home',
+        project: null,
+        path: custom,
+        branch: null,
+        hostId: 'local'
+      }
+    ],
+    truncated: false
+  })
+  const worker = await mountWorker({ default: w.activate, deactivate: w.deactivate }, { host })
+  try {
+    const overview = await worker.request('bots.overview', { force: true })
+    assert.equal(overview.bots.find((b) => b.name === 'Helper Bot')?.workspaceId, 'wl-custom')
+    assert.equal(overview.questions[0]?.workspaceId, 'wl-custom', 'its question can go to the bot’s home')
+  } finally {
+    await worker.deactivate()
+    box.dispose()
+  }
+})

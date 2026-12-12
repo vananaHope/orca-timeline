@@ -513,11 +513,22 @@ export function createWorker(deps: WorkerDeps) {
         if (!scopes.length) continue
         const inDispatch = (at: number) => scopes.some((scope) => inScope(at, scope))
         const images: DetectedImage[] = [
-          ...scopes.flatMap((scope) =>
-            scope.parsed.imagePaths
-              .filter((image) => inScope(image.at, scope))
-              .map((image) => ({ ...image, source: 'transcript' as const }))
-          ),
+          // Each mention within its dispatch, newest first. A path the session mentions again after
+          // the dispatch ended (a later dispatch saving to it) counts for this one only while the
+          // file is still as it was then: written again after the end, it is the later dispatch's.
+          ...scopes
+            .flatMap((scope) =>
+              scope.parsed.imagePaths
+                .filter((image) => inScope(image.at, scope))
+                .map((image) => ({
+                  ...image,
+                  source: 'transcript' as const,
+                  ...(scope.parsed.imagePaths.some((o) => o.path === image.path && o.at > scope.to)
+                    ? { notAfter: scope.to }
+                    : {})
+                }))
+            )
+            .sort((a, b) => b.at - a.at),
           // A hook detection counts only from the dispatch worker's own terminal, while it ran: another
           // agent in the same workspace, or one the hook could not place in a terminal, adds nothing.
           ...hooks

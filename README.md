@@ -82,7 +82,9 @@ workspace mode, exactly as above. What it adds comes from the `orca` CLI, read-o
   each option, a box to write your own answer and **Copy my answer**, and **Go to the chat**. The panel never
   sends anything for you: you paste the answer in the bot's chat yourself.
 - **Bots & Workers** (the third tab): every local bot with its chats and waiting questions, and the running
-  workers with their state, workspace and pull request; a press jumps to the chat or the workspace.
+  workers with their state, workspace and pull request; a press jumps to the chat or the workspace. It refreshes
+  when a worker is replaced or changes state, even when the counts stay the same. A bot's home is found under
+  `~/.orca/bots/` or in any local folder workspace whose own `bot.json` names the bot.
 
 Without the `orca` CLI, or when it fails, bot mode still shows the chats' transcripts as a plain timeline, and
 Bots & Workers says why it is empty.

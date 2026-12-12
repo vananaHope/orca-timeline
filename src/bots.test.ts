@@ -718,3 +718,42 @@ test('bots: the last budget cut of a large overview says the questions were cut'
   assert.equal(small.questions.length, 3)
   assert.equal(small.questionsTruncated, false)
 })
+
+test('bots: a worker replaced by another, or changing what the Bots & Workers tab shows, changes the signature', () => {
+  const worker = (id: string, state = 'working', workspaceId: string | null = 'wl-a') => ({
+    id,
+    bot: 'Helper Bot',
+    title: `Worker ${id}`,
+    agent: 'claude',
+    state,
+    workspaceName: workspaceId,
+    workspaceId,
+    branch: 'feat/x',
+    live: true,
+    prUrl: null,
+    startedAt: T0
+  })
+  const overview = (workers: ReturnType<typeof worker>[]): BotsOverview => ({
+    available: true,
+    notice: null,
+    bots: [],
+    questions: [],
+    questionsTotal: 0,
+    questionsTruncated: false,
+    questionsMore: false,
+    workers,
+    at: T0
+  })
+  const one = botsSignature(overview([worker('ctx_0000000000a1')]))
+  assert.equal(one, botsSignature(overview([worker('ctx_0000000000a1')])), 'the same workers, the same signature')
+  // One running worker replaced by another: the count stays 1.
+  assert.notEqual(one, botsSignature(overview([worker('ctx_0000000000a2')])))
+  // The same worker, another state (still counted as running) or another workspace.
+  assert.notEqual(one, botsSignature(overview([worker('ctx_0000000000a1', 'running')])))
+  assert.notEqual(one, botsSignature(overview([worker('ctx_0000000000a1', 'working', 'wl-b')])))
+  // A settled worker that is not counted as running, changing state, is a change too.
+  assert.notEqual(
+    botsSignature(overview([worker('ctx_0000000000a1'), worker('ctx_0000000000a3', 'completed')])),
+    botsSignature(overview([worker('ctx_0000000000a1'), worker('ctx_0000000000a3', 'failed')]))
+  )
+})

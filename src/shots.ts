@@ -375,12 +375,14 @@ function toShot(
   source: ShotSource,
   fallbackAt: number | null,
   approver: ShotApprover,
-  platform: NodeJS.Platform
+  platform: NodeJS.Platform,
+  notAfter?: number
 ): Shot | null {
   const mime = imageMime(file)
   if (!mime) return null
   const stat = approver.approve(file)
   if (!stat) return null
+  if (notAfter !== undefined && stat.mtimeMs > notAfter) return null
   const meta = readShotMeta(file, platform)
   return {
     id: stat.id,
@@ -482,7 +484,16 @@ export function collectFolderShots(
   )
 }
 
-export type DetectedImage = { path: string; at: number; source: Extract<ShotSource, 'transcript' | 'hook'> }
+/**
+ * An image an agent mentioned. `notAfter`: the file must not have changed since this time (the end
+ * of the dispatch that mentioned it): an image written again after it is that later work's, not this one's.
+ */
+export type DetectedImage = {
+  path: string
+  at: number
+  source: Extract<ShotSource, 'transcript' | 'hook'>
+  notAfter?: number
+}
 
 /** A mentioned path made absolute: `file://` decoded, `~` expanded, relative ones resolved against the workspace. */
 export function resolveMentionedPath(
@@ -519,16 +530,23 @@ export function collectDetectedShots(
   platform = process.platform
 ): Shot[] {
   const out: Shot[] = []
-  const seen = new Set<string>()
+  // A file is listed once, at its first mention that holds: a mention whose `notAfter` the file
+  // changed since does not hide a later mention of the same file.
+  const listed = new Set<string>()
+  const tried = new Set<string>()
   for (const image of images) {
     const file = resolveMentionedPath(image.path, workspacePath, home, platform)
     if (!file || !imageMime(file)) continue
     const key = normalizePath(file, platform)
-    if (seen.has(key)) continue
-    seen.add(key)
+    const attempt = `${key}\n${image.notAfter ?? ''}`
+    if (listed.has(key) || tried.has(attempt)) continue
+    tried.add(attempt)
     if (isStaticAsset(file, workspacePath, platform)) continue
-    const shot = toShot(file, image.source, image.at, approver, platform)
-    if (shot) out.push(shot)
+    const shot = toShot(file, image.source, image.at, approver, platform, image.notAfter)
+    if (shot) {
+      listed.add(key)
+      out.push(shot)
+    }
   }
   return out
 }
