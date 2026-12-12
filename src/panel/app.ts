@@ -221,7 +221,7 @@ function resetSession() {
 function forgetShots() {
   shotsWorkspace += 1
   clearShots(state)
-  inlineSlider = null
+  dropInlineSlider()
 }
 
 /** The tab or visibility changed: load what was kept while the Timeline was out of sight. */
@@ -1211,10 +1211,18 @@ let inlineSlider: { key: string; slider: Slider } | null = null
 /** One load per before/after pair: a failed pair waits for Retry or another pick, never redraws into a new request. */
 const inlineLoads = new PairLoadGate()
 
+/** Lets go of the inline slider: it stops watching its size. */
+function dropInlineSlider() {
+  inlineSlider?.slider.dispose()
+  inlineSlider = null
+}
+
 function inlineCompare() {
   const { before, after } = state
-  if (!before || !after) return null
-  const key = `${before.id}|${after.id}`
+  const key = before && after ? `${before.id}|${after.id}` : null
+  // A slider for another pair (or none) is not drawn again: it goes, so it watches nothing.
+  if (inlineSlider && inlineSlider.key !== key) dropInlineSlider()
+  if (!before || !after || !key) return null
   const box = h('div', { class: 'inline-compare' })
   if (inlineSlider?.key === key) {
     box.append(inlineSlider.slider.el)

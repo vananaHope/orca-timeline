@@ -106,6 +106,7 @@ function draw() {
   const [before, after] = sides()
   const now = Date.now()
   const position = slider?.position() ?? 50
+  slider?.dispose()
   slider = createSlider({
     before: { src: images.get(before.shotId)!, label: before.title, time: stamp(before.at, now) },
     after: { src: images.get(after.shotId)!, label: after.title, time: stamp(after.at, now) },
@@ -276,6 +277,7 @@ async function show(text: string) {
       const natural = await decode(src)
       if (seq !== showSeq) return
       descriptor = null
+      slider?.dispose()
       slider = null
       single = { side: resolved.before, src, width: natural.naturalWidth, height: natural.naturalHeight, zoom: null }
       drawSingle()
