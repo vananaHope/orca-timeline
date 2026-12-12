@@ -12,6 +12,7 @@ import {
   TimelineRefreshGate,
   type PanelView
 } from './refresh'
+import { ClampRefresh, watchClamps } from './clamp'
 import { ANCHOR_ATTR, captureAnchor, isSelecting, restoreAnchor } from './scroll'
 import {
   agentName,
@@ -705,11 +706,16 @@ function isClamped(el: HTMLElement): boolean {
   return el.scrollHeight > el.clientHeight + 1
 }
 
-/** Marks turns whose text is cut, so only they look and act openable. */
+/** Marks turns whose text is cut, so only they look and act openable; the scroll position stays. */
 function markClamped() {
+  const top = body.scrollTop
   for (const el of body.querySelectorAll<HTMLElement>('.turn-text:not(.open)'))
     el.closest('li')?.classList.toggle('clamped', isClamped(el))
+  if (body.scrollTop !== top) body.scrollTop = top
 }
+
+/** A width change or showing again cuts texts anew without any redraw: measure them again then. */
+const clamps = new ClampRefresh((run) => requestAnimationFrame(run), markClamped)
 
 function timelineView() {
   if (!state.workspace) {
@@ -1045,6 +1051,7 @@ export function render(): void {
   body.replaceChildren(state.error ? h('div', { class: 'notice', role: 'alert' }, state.error) : '', content)
   foot.replaceChildren(compareBar() ?? '', state.toast ? h('div', { class: 'toast', role: 'status' }, state.toast) : '')
   markClamped()
+  clamps.drew(body.clientWidth)
   restoreAnchor(body, anchor)
   refocus(focused)
 }
@@ -1080,6 +1087,10 @@ export function start(): void {
   document.addEventListener('visibilitychange', viewChanged)
   window.addEventListener('resize', viewChanged)
   window.addEventListener('focus', viewChanged)
+  const stopClamps = watchClamps(body, clamps)
+  window.addEventListener('pagehide', (event) => {
+    if (!event.persisted) stopClamps()
+  })
   void loadSessions()
   void loadActive()
 }
