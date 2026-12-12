@@ -129,15 +129,18 @@ The plugin runs as a `trusted-worker` (its own Node process with your user accou
   file changes, Antigravity's `write_to_file` / `replace_file_content`, …). Only plain files inside the workspace
   are listed (no path outside it, no symbolic link or junction on the way, nothing under `.git/`,
   `node_modules/` or `.session-timeline/`), and only when the call's own result says it succeeded (a Codex patch
-  that failed verification or that the user turned down, or a call that never got a result, counts as nothing).
+  counts only when its output shows it was applied, such as exit code 0 or `Success. Updated the following files:`,
+  and says no failure; a call that never got a result counts as nothing).
   `file.open` opens only a file the Deliverables list showed, and checks everything again right before each
   `editor.open`, never from a cache: the same workspace has the focus, the session is still in a freshly listed
   set of its sessions, its transcript names the file, and the file is still the one listed (same device and inode
   as when the list was made, no link swapped in).
 - Links that carry a secret (`?token=`, `&sig=`, `user:password@`, …) are never listed, shown or copied; the Info
   Card's Markdown copy masks secrets in its title, summary and checklist. In text, the values of signature and
-  token parameters inside URLs (`sig`, `X-Amz-Signature`, `X-Amz-Credential`, `access_token`, `api_key`, `key`, …)
-  become `[REDACTED]`, in the copied recent turns and in the Haiku excerpt alike. Session keys over 256 characters are
+  token parameters inside URLs (`sig`, `session`, `X-Amz-Signature`, `X-Amz-Credential`, `access_token`, `api_key`,
+  `key`, …) become `[REDACTED]`, in the copied recent turns and in the Haiku excerpt alike. Names are read as a
+  server reads them (`%73ig` is `sig`, `token[]` is `token`), and a URL inside a parameter (`?redirect=https://…`,
+  also percent-encoded) is checked the same way, for masking and for leaving links out alike. Session keys over 256 characters are
   refused, titles are cut to 300, and every answer is checked whole against its byte budget before it leaves.
 - Panels and the compare editor cannot read files or name one: the worker gives each image it listed a random id
   and serves only those, in chunks of 288 KiB, after checking that the file is still the same plain file (no

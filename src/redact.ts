@@ -64,20 +64,69 @@ function maskValue(head: string, value: string): string {
 }
 
 /**
- * Query and fragment parameter names whose value is a secret in a URL: signatures, credentials,
- * tokens and keys (`?sig=`, `&X-Amz-Signature=`, `&X-Amz-Credential=`, `#access_token=`, `&key=`).
+ * URL parameter names whose value is a secret: signatures, credentials, sessions, tokens and keys
+ * (`?sig=`, `&X-Amz-Signature=`, `&X-Amz-Credential=`, `?session=`, `#access_token=`, `&key=`). One
+ * list, so masking text and leaving links out judge every parameter the same way.
  */
-const SECRET_PARAM_NAME_RE =
-  /^(?:[\w.-]*?(?:passw(?:or)?d|passphrase|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|credential|signature|session[_-]?(?:key|id|token)|auth(?!or))[\w.-]*|sig|key|code|jwt|otp|ticket|pwd)$/i
+const SECRET_PARAM_RE =
+  /(passw(?:or)?d|passphrase|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|credential|cookie|signature|session|auth(?!or)|^(?:sig|code|key|jwt|otp|ticket|nonce)$)/i
+
+/** How deep a URL inside a parameter value (`?redirect=https://...`) is looked into; deeper ones are masked whole. */
+const MAX_URL_DEPTH = 3
+
+/** Percent-decoded (`%73ig` is `sig`), up to three times for a value encoded twice; text that is no valid encoding stays. */
+function decoded(text: string): string {
+  let out = text
+  for (let i = 0; i < 3; i++) {
+    let next: string
+    try {
+      next = decodeURIComponent(out.replace(/\+/g, ' '))
+    } catch {
+      break
+    }
+    if (next === out) break
+    out = next
+  }
+  return out
+}
+
+/**
+ * True when a URL parameter named `name` holds a secret, read as a server would: percent-decoded,
+ * and with array and nested brackets taken apart (`token[]`, `auth[token]`).
+ */
+export function isSecretParamName(name: string): boolean {
+  return decoded(name)
+    .split(/[[\]]+/)
+    .some((part) => part !== '' && SECRET_PARAM_RE.test(part))
+}
 
 /** `?name=value`, `&name=value`, `#name=value` or `;name=value` in a URL: the value runs to the next `&`, `#` or space. */
-const URL_PARAM_RE = /([?&#;])([A-Za-z0-9_.\-[\]]{1,64})=([^&#\s"'<>`)\]]*)/g
+const URL_PARAM_SOURCE = String.raw`([?&#;])([A-Za-z0-9_.%\-[\]]{1,96})=([^&#\s"'<>\`)\]]*)`
 
-/** Masks the value of every URL parameter named after a secret, wherever the URL sits in the text. */
-function maskUrlParams(text: string): string {
-  return text.replace(URL_PARAM_RE, (whole, sep: string, name: string, value: string) =>
-    value && value !== MASK && SECRET_PARAM_NAME_RE.test(name) ? `${sep}${name}=${MASK}` : whole
-  )
+/** A value that is (or holds, encoded) a URL or a parameter list of its own. */
+const NESTED_RE = /:\/\/|[?&#;][^=\s]{1,96}=/
+
+/**
+ * Masks the value of every URL parameter named after a secret, wherever the URL sits in the text.
+ * A value that holds a URL (`?redirect=https://host/?sig=...`, also percent-encoded) has that URL
+ * checked the same way: masked inside when written out, masked whole when encoded.
+ */
+function maskUrlParams(text: string, depth = 0): string {
+  return text.replace(new RegExp(URL_PARAM_SOURCE, 'g'), (whole, sep: string, name: string, value: string) => {
+    if (!value || value === MASK) return whole
+    if (isSecretParamName(name)) return `${sep}${name}=${MASK}`
+    const inner = maskNested(value, depth + 1)
+    return inner === value ? whole : `${sep}${name}=${inner}`
+  })
+}
+
+function maskNested(value: string, depth: number): string {
+  const plain = decoded(value)
+  if (!NESTED_RE.test(value) && !NESTED_RE.test(plain)) return value
+  if (depth > MAX_URL_DEPTH) return MASK
+  const out = value.includes('://') ? maskUrlParams(value, depth) : value
+  if (plain !== value && maskUrlParams(plain, depth) !== plain) return MASK
+  return out
 }
 
 /** Masks every secret in `text`. Run it before any text is cut short: a cut must never expose part of a secret. */
@@ -90,16 +139,17 @@ export function redact(text: string): string {
   return out
 }
 
-/** Query and fragment parameter names that carry a secret in a URL: `?token=`, `&sig=`, `#access_token=`. */
-const SENSITIVE_PARAM_RE =
-  /(passw(?:or)?d|passphrase|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|credential|cookie|auth(?!or)|session|signature|^sig$|^code$|^key$|^jwt$|^otp$|^ticket$|^nonce$)/i
-
 /**
  * True when a URL holds a secret: user info (`https://user:pass@host`), a parameter named after a
- * secret (`?token=`, `&X-Amz-Signature=`, `#access_token=`), or anything `redact` would mask. Such
- * links are never listed nor copied: a link cannot be shown with part of it masked and still work.
+ * secret (`?token=`, `?%73ig=`, `?token[]=`, `&X-Amz-Signature=`, `#access_token=`), a URL in a
+ * parameter value that holds one (`?redirect=https://host/?sig=...`), or anything `redact` would
+ * mask. Such links are never listed nor copied: a link cannot be shown with part of it masked and still work.
  */
 export function isSensitiveUrl(url: string): boolean {
+  return sensitiveAt(url, 0)
+}
+
+function sensitiveAt(url: string, depth: number): boolean {
   if (redact(url) !== url) return true
   let parsed: URL
   try {
@@ -108,10 +158,15 @@ export function isSensitiveUrl(url: string): boolean {
     return true
   }
   if (parsed.username || parsed.password) return true
-  const params = [...parsed.searchParams.keys()]
+  const params = [...parsed.searchParams]
   const hash = parsed.hash.replace(/^#!?\/?/, '')
-  if (hash.includes('=')) params.push(...new URLSearchParams(hash.replace(/^[^?]*\?/, '')).keys())
-  return params.some((name) => SENSITIVE_PARAM_RE.test(name))
+  if (hash.includes('=')) params.push(...new URLSearchParams(hash.replace(/^[^?]*\?/, '')))
+  return params.some(([name, value]) => {
+    if (isSecretParamName(name)) return true
+    const inner = decoded(value)
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(inner)) return false
+    return depth >= MAX_URL_DEPTH || sensitiveAt(inner, depth + 1)
+  })
 }
 
 function clip(text: string, max: number): string {

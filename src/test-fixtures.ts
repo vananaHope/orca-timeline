@@ -365,6 +365,24 @@ export function urlsWithSecrets(): string {
 }
 
 /**
+ * URLs whose secret a plain name check misses, put together at run time: a percent-encoded name
+ * (`%73ig`), `session`, an array name (`token[]`), and a signed URL inside a redirect, written out
+ * and percent-encoded. Each carries its own fake value.
+ */
+export function evasiveSecretUrls(): { urls: string[]; values: string[] } {
+  const values = [0, 1, 2, 3, 4].map((i) => glue('Ev', 'K'.repeat(18), String(i)))
+  const inner = (v: string) => glue('https://example.invalid/?', 's', 'ig=', v)
+  const urls = [
+    glue('https://e0.example.com/a?', '%73', 'ig=', values[0]!, '&w=1'),
+    glue('https://e1.example.com/a?', 'sess', 'ion=', values[1]!, '&page=2'),
+    glue('https://e2.example.com/a?', 'to', 'ken[]=', values[2]!, '&n=1'),
+    glue('https://e3.example.com/login?redirect=', inner(values[3]!), '&w=1'),
+    glue('https://e4.example.com/login?redirect=', encodeURIComponent(inner(values[4]!)), '&w=1')
+  ]
+  return { urls, values }
+}
+
+/**
  * Masking cases are written with key words split by `~` (`pass~word=...`, `--pass~word ...`,
  * `Author~ization: Ba~sic ...`), so a secret scanner reading the source sees no assignment, CLI
  * flag or auth header; the tests remove the `~` before running them.

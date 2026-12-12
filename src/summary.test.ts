@@ -1,9 +1,16 @@
 import { assert, test } from 'orca/testing'
 import type { ParsedTranscript } from './parsers/builder.ts'
 import type { Turn } from './protocol.ts'
-import { buildExcerpt, isSensitiveUrl, redact } from './redact.ts'
+import { buildExcerpt, isSecretParamName, isSensitiveUrl, redact } from './redact.ts'
 import { jsonBytes } from './budget.ts'
-import { fakeSecrets as fake, secretUrlParams, sensitiveUrls, unsplit, urlsWithSecrets } from './test-fixtures.ts'
+import {
+  evasiveSecretUrls,
+  fakeSecrets as fake,
+  secretUrlParams,
+  sensitiveUrls,
+  unsplit,
+  urlsWithSecrets
+} from './test-fixtures.ts'
 import {
   buildCard,
   buildPrompt,
@@ -155,6 +162,30 @@ test('excerpt: the Haiku excerpt never carries a URL signature or token value', 
   )
   for (const p of secretUrlParams) assert.ok(!excerpt.includes(p.value), `${p.name}'s value stays out of the excerpt`)
   assert.ok(excerpt.includes('[REDACTED]'))
+})
+
+test('redact: an encoded name, session, an array name and a signed URL in a redirect are masked and never listed', () => {
+  const { urls, values } = evasiveSecretUrls()
+  const masked = redact(urls.map((u) => `see ${u} now`).join('\n'))
+  values.forEach((value, i) => assert.ok(!masked.includes(value), `case ${i}: the value is masked`))
+  assert.ok(masked.includes('&w=1 now') && masked.includes('&page=2') && masked.includes('&n=1'), 'the rest stays')
+  for (const url of urls) assert.equal(isSensitiveUrl(url), true, url)
+  const excerpt = buildExcerpt({
+    title: 'T',
+    firstPrompt: urls.join(' '),
+    turns: urls.map((u, i) => turn(i, 'assistant', u))
+  })
+  for (const value of values) assert.ok(!excerpt.includes(value), 'the Haiku excerpt never carries it')
+  // One rule for names, as a server reads them.
+  for (const name of ['%73ig', '%2573ig', 'session', 'token[]', 'auth[token]', 'X-Amz-Credential', 'access_token']) {
+    assert.equal(isSecretParamName(name), true, name)
+  }
+  for (const name of ['q', 'page', 'author', 'keyword', 'redirect', 'w[]'])
+    assert.equal(isSecretParamName(name), false, name)
+  // A redirect to a plain page is a plain link.
+  const plain = 'https://example.com/login?next=https://example.com/page&w=1'
+  assert.equal(redact(plain), plain)
+  assert.equal(isSensitiveUrl(plain), false)
 })
 
 const count = (promptCount: number): PromptCursor => ({ promptCount, promptTimes: [] })

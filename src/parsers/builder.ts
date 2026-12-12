@@ -67,7 +67,7 @@ export const MAX_FILES = 500
 /** Files one turn lists. */
 export const MAX_TURN_FILES = 12
 /** Tool calls kept waiting on their result at most; the oldest is forgotten past it. */
-const MAX_PENDING_CALLS = 500
+export const MAX_PENDING_CALLS = 500
 
 /** A tool call whose result has not come yet. */
 type PendingCall = { turnId: string; at: number; files: FileTouch[]; creates: boolean; unnamed: boolean }

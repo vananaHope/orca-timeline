@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { ActiveWorkspace, InfoCard, Progress } from '../protocol'
-import { fakeSecrets, secretUrlParams, sensitiveUrls, urlsWithSecrets } from '../test-fixtures'
+import { evasiveSecretUrls, fakeSecrets, secretUrlParams, sensitiveUrls, urlsWithSecrets } from '../test-fixtures'
 import {
   agentStrip,
   cardMarkdown,
@@ -271,4 +271,27 @@ test('settings: a save that answers clears only the draft it sent; typing done m
   assert.equal(settledDraft('5', ''), '', 'cleared while saving: kept empty, not refilled')
   assert.equal(settledDraft(null, null), null)
   assert.equal(settledDraft(null, '7'), '7', 'typed after a save that sent no draft: kept')
+})
+
+test('card Markdown: encoded, session, array and redirect URL secrets are masked in recent turns and left out of links', () => {
+  const { urls, values } = evasiveSecretUrls()
+  const card: InfoCard = {
+    key: 'codex:s',
+    title: 'Login',
+    goal: null,
+    status: null,
+    nextStep: null,
+    links: urls.map((url, i) => ({ label: `l${i}`, url, timestamp: i })),
+    stats: { turnCount: 1, fileCount: 0, commitCount: 0, shotCount: 0, activeMs: 0 },
+    progress: null,
+    recent: urls.map((text, i) => ({ role: 'assistant' as const, text, at: i })),
+    engine: 'rules',
+    generatedAt: 1,
+    userPromptCount: 1,
+    pending: false,
+    notice: null
+  }
+  const md = cardMarkdown(card, card.stats, null)
+  for (const value of values) assert.ok(!md.includes(value), 'not copied')
+  for (const url of urls) assert.ok(!md.includes(`](${url})`), 'no such link is copied')
 })

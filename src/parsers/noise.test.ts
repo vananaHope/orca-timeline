@@ -1,10 +1,18 @@
 // The three parsers share one cleaning and activity layer: noise never reaches a Turn, and the
 // checklist, written files, open question and failures come out of synthetic transcripts.
 import { assert, test } from 'orca/testing'
-import { agyNoisyEntries, claudeNoisyEntries, codexNoisyEntries, sensitiveUrls, T0 } from '../test-fixtures.ts'
+import { buildExcerpt } from '../redact.ts'
+import {
+  agyNoisyEntries,
+  claudeNoisyEntries,
+  codexNoisyEntries,
+  evasiveSecretUrls,
+  sensitiveUrls,
+  T0
+} from '../test-fixtures.ts'
 import { parseAntigravityEntries } from './antigravity.ts'
 import { parseClaudeEntries } from './claude.ts'
-import { codexOutputOk, parseCodexEntries } from './codex.ts'
+import { codexOutputOk, codexPatchOk, parseCodexEntries } from './codex.ts'
 
 const NOISE =
   /NO_REPLY|NO REPLY|\[Orca|SOUL\.md|<system-reminder|<SYSTEM_MESSAGE|<ADDITIONAL_METADATA|<USER_REQUEST|\[Payload|To give this worker|────/
@@ -411,4 +419,92 @@ test('links: a URL with a secret in it (token, user:password, signature) is neve
     parsed.links.map((l) => l.url),
     ['https://example.com/docs']
   )
+})
+
+test('codex: URL secrets a plain name check misses never reach turns, links or the Haiku excerpt', () => {
+  const { urls, values } = evasiveSecretUrls()
+  const at = (m: number) => new Date(T0 + m * 60_000).toISOString()
+  const parsed = parseCodexEntries(
+    [
+      { timestamp: at(0), type: 'session_meta', payload: { id: 'x3', cwd: '/w/app' } },
+      {
+        timestamp: at(1),
+        type: 'response_item',
+        payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: `Open ${urls[0]}` }] }
+      },
+      ...urls.map((url, i) => ({
+        timestamp: at(2 + i),
+        type: 'response_item',
+        payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: `Done: ${url}` }] }
+      }))
+    ] as Record<string, unknown>[],
+    'x3'
+  )
+  const seen = JSON.stringify([parsed.turns, parsed.links, parsed.firstPrompt])
+  for (const value of values) assert.ok(!seen.includes(value), 'masked in turns, first prompt and links')
+  assert.equal(parsed.links.filter((l) => /e[0-4]\.example\.com/.test(l.url)).length, 0, 'none is listed')
+  const excerpt = buildExcerpt({ title: 'T', firstPrompt: parsed.firstPrompt, turns: parsed.turns })
+  for (const value of values) assert.ok(!excerpt.includes(value))
+})
+
+test('codex: an apply_patch output counts only with evidence it was applied and no failure said', () => {
+  for (const failed of [
+    'Failed to write file src/a.ts',
+    'apply_patch failed: permission denied',
+    'Exit code: 0\nFailed to write file src/a.ts',
+    JSON.stringify({ output: 'apply_patch failed: permission denied', metadata: { exit_code: 0 } }),
+    JSON.stringify({ output: 'Success. Updated the following files:\nM a.ts', metadata: { exit_code: 1 } }),
+    'Updated the files, I think',
+    '',
+    { status: 'declined' },
+    { status: undefined }
+  ]) {
+    assert.equal(codexPatchOk(failed), false, JSON.stringify(failed))
+  }
+  for (const applied of [
+    'Success. Updated the following files:\nA src/error-handler.ts\nM src/failed-jobs.ts',
+    'Exit code: 0\nWall time: 0.1s\nOutput:\nSuccess. Updated the following files:\nM a.ts',
+    JSON.stringify({ output: 'Done', metadata: { exit_code: 0 } }),
+    { status: 'completed' }
+  ]) {
+    assert.equal(codexPatchOk(applied), true, JSON.stringify(applied))
+  }
+})
+
+test('codex: a patch whose output says it could not write lists no file, named or not', () => {
+  const at = (m: number) => new Date(T0 + m * 60_000).toISOString()
+  const item = (m: number, payload: Record<string, unknown>) => ({ timestamp: at(m), type: 'response_item', payload })
+  const patch = (id: string | null, file: string) =>
+    item(1, {
+      type: 'custom_tool_call',
+      name: 'apply_patch',
+      ...(id ? { call_id: id } : {}),
+      input: `*** Begin Patch\n*** Update File: ${file}\n@@\n-a\n+b\n*** End Patch`
+    })
+  const output = (id: string | null, text: string) =>
+    item(2, { type: 'custom_tool_call_output', ...(id ? { call_id: id } : {}), output: text })
+  const parsed = parseCodexEntries(
+    [
+      { timestamp: at(0), type: 'session_meta', payload: { id: 'x4', cwd: '/w/app' } },
+      patch('w1', 'src/a.ts'),
+      patch('p1', 'src/b.ts'),
+      patch('s1', 'src/error-handler.ts'),
+      patch('q1', 'src/quiet.ts'),
+      patch(null, 'src/unnamed.ts'),
+      item(1, { type: 'function_call', name: 'shell', arguments: '{"command":["ls"]}' }),
+      output('w1', 'Failed to write file src/a.ts'),
+      output('p1', 'apply_patch failed: permission denied'),
+      output('s1', 'Success. Updated the following files:\nM src/error-handler.ts'),
+      output('q1', 'no word on it'),
+      output(null, 'apply_patch failed: permission denied'),
+      output(null, 'plain listing')
+    ] as Record<string, unknown>[],
+    'x4'
+  )
+  assert.deepEqual(
+    parsed.files.map((f) => f.path),
+    ['src/error-handler.ts'],
+    'only the patch whose output shows it applied is a deliverable'
+  )
+  assert.equal(parsed.failureStreak, 0, 'a shell with ordinary output is no failure')
 })
