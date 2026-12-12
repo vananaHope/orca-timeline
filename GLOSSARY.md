@@ -43,3 +43,27 @@ _Avoid_: image, capture, asset (a repository's own images are never Shots)
 **Compare Session**
 Two Shots, Before and After, opened side by side in a large editor tab through a temporary compare file that is removed afterwards; or one Shot opened alone in that tab to see it large (its single mode). The file holds only a random token and a format version; the worker knows which Shots it stands for, and the editor can read only those.
 _Avoid_: diff, comparison file
+
+**Bot Mode**
+How the panel works while the focused Workspace is an Orca bot's home (it holds a `bot.json`, or sits in `~/.orca/bots/<bot>`): Sessions are the bot's Bot Chats, the Timeline adds Milestones, Deliverables add the Worker Roll-up, and the bot's Needs You Questions are pinned. Any other Workspace is in _workspace mode_, as before.
+_Avoid_: bot view, assistant mode
+
+**Bot Chat**
+One conversation the owner has with a bot in Orca (its Home Chat or another chat), as `orca bot chats` lists it. Its id is the Orca terminal handle, so it is matched to the Session transcript recorded in that terminal, else by its last words or its last activity time.
+_Avoid_: thread, conversation, session (a Bot Chat is shown through a Session)
+
+**Milestone**
+One row the Timeline draws between Turns from the bot's items: a worker started, finished or failed, a pull request was linked, an item was done, or an item asks the owner. It replaces the worker's own `worker_done` mail when both tell the same thing.
+_Avoid_: event, notification, status update
+
+**Worker**
+An agent a bot dispatched into its own Workspace to do one item. Its Workspace, branch, state and pull request come from `orca bot work list` and the item's dispatch links.
+_Avoid_: child, sub-agent, helper
+
+**Worker Roll-up**
+The Deliverables of a Bot Chat gathered from its Workers: their Shots, the files they wrote (tagged with the Worker), their commits and pull requests, and the merge commit of a pull request found in a registered repository.
+_Avoid_: aggregate, summary
+
+**Needs You Question**
+An item of a local bot in the `needs_you` state: what the bot asks the owner, with its options. The panel lets the owner copy an answer and go to the chat; it never answers for them.
+_Avoid_: prompt, approval, request

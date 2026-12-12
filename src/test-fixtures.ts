@@ -594,3 +594,237 @@ export function agyNoisyEntries(): unknown[] {
     }
   ]
 }
+
+// ---- Orca bots (synthetic `orca bot … --json` answers) ----
+
+export const BOT_ID = '00000000-0000-4000-8000-0000000000b1'
+export const OTHER_BOT_ID = '00000000-0000-4000-8000-0000000000b2'
+export const HOME_CHAT = '00000000-0000-4000-8000-00000000c001'
+export const WORK_CHAT = '00000000-0000-4000-8000-00000000c002'
+export const WORKER_DISPATCH = 'ctx_0000000000a1'
+
+/** A bot home with its `bot.json` under the fake home folder. */
+export function writeBotHome(env: LocalEnv, dir = 'helper', name = 'Helper Bot', id = BOT_ID): string {
+  const home = join(env.home, '.orca', 'bots', dir)
+  write(join(home, 'bot.json'), JSON.stringify({ id, name, agent: 'claude', members: [] }))
+  write(join(home, 'SOUL.md'), `# ${name}\n`)
+  return home
+}
+
+/** A bot chat transcript: the person asks, the bot answers, a worker's done mail and another bot's reply arrive. */
+export function botChatEntries(cwd: string, sessionId: string): unknown[] {
+  const base = { cwd, sessionId, isSidechain: false, userType: 'external' }
+  const user = (minutes: number, content: string) => ({
+    ...base,
+    type: 'user',
+    timestamp: iso(minutes),
+    message: { role: 'user', content }
+  })
+  const bot = (minutes: number, text: string) => ({
+    ...base,
+    type: 'assistant',
+    timestamp: iso(minutes),
+    message: { role: 'assistant', content: [{ type: 'text', text }] }
+  })
+  return [
+    user(0, '<system-reminder>internal</system-reminder>Ship the export button with a test.'),
+    bot(1, 'I will start a worker for the export button.'),
+    user(
+      20,
+      [
+        '──── From: orca_session_id:11111111-2222-4333-8444-555555555555 (worker_done) ────',
+        'Subject: Export button done',
+        'Task ID: task_0000000000a1',
+        'Added the export button and its test.',
+        '[Payload: {"files":1}]'
+      ].join('\n')
+    ),
+    user(
+      26,
+      ['──── From: bot:Reviewer Bot (handoff) ────', 'Subject: PR #7 merged', 'Merged after the checks passed.'].join(
+        '\n'
+      )
+    ),
+    bot(27, 'NO_REPLY'),
+    bot(28, '[Orca: worker finished] The export button is merged in PR #7.')
+  ]
+}
+
+/** One `orca bot … --json` envelope. */
+export function cliEnvelope(result: unknown): string {
+  return JSON.stringify({ id: 'req', ok: true, result, _meta: { runtimeId: 'rt' } })
+}
+
+export type FakeBotCli = { calls: string[][]; runner: (args: readonly string[]) => Promise<string> }
+
+/**
+ * A fake `orca` CLI with two local bots and one on a paired server: the helper bot has a home chat
+ * and a work chat, a worker in `workerWorkspace`, a merged pull request and, with `needsYou`, a
+ * question waiting on the person.
+ */
+export function fakeBotCli(options: { workerWorkspace: string; needsYou?: boolean; fail?: boolean }): FakeBotCli {
+  const calls: string[][] = []
+  const question = {
+    eventId: 'e1',
+    text: 'The reviewer is away.\n\nMerge without the review?',
+    gist: 'The reviewer is away.',
+    decisions: [
+      {
+        question: 'Merge without the review?',
+        replies: [
+          { label: 'Merge now', recommended: false },
+          { label: 'Wait for Monday', detail: 'The reviewer is back then', recommended: true }
+        ]
+      }
+    ]
+  }
+  const items = [
+    {
+      number: 7,
+      title: 'Export button',
+      status: 'done',
+      chat: { id: WORK_CHAT, kind: 'chat', title: 'Export work' },
+      question: null,
+      links: [
+        {
+          kind: 'dispatch',
+          ref: WORKER_DISPATCH,
+          latest: null,
+          title: 'Build the export button',
+          state: 'completed',
+          agent: 'claude',
+          host: null,
+          startedAt: T0 + 2 * 60_000,
+          settledAt: T0 + 20 * 60_000,
+          report: { subject: 'Export button done', body: 'Added the button.\nThe test passes.' },
+          pr: null
+        },
+        {
+          kind: 'dispatch',
+          ref: 'ctx_0000000000ff',
+          title: 'Remote worker',
+          state: 'working',
+          agent: 'codex',
+          host: 'ssh:elsewhere',
+          startedAt: T0 + 3 * 60_000
+        },
+        { kind: 'pr', ref: 'example/app#7', pr: null }
+      ],
+      createdAt: T0,
+      updatedAt: T0 + 26 * 60_000,
+      closedAt: T0 + 26 * 60_000
+    },
+    ...(options.needsYou
+      ? [
+          {
+            number: 8,
+            title: 'Release notes',
+            status: 'needs_you',
+            chat: { id: WORK_CHAT, kind: 'chat', title: 'Export work' },
+            question,
+            links: [],
+            createdAt: T0 + 30 * 60_000,
+            updatedAt: T0 + 31 * 60_000,
+            closedAt: null
+          }
+        ]
+      : [])
+  ]
+  const runner = async (args: readonly string[]) => {
+    calls.push([...args])
+    if (options.fail) throw new Error('orca CLI not found')
+    const command = args.filter((a) => !a.startsWith('--')).join(' ')
+    const flag = (name: string) => args.find((a) => a.startsWith(`${name}=`))?.slice(name.length + 1) ?? null
+    if (command === 'bot list') {
+      return cliEnvelope({
+        bots: [
+          {
+            id: BOT_ID,
+            name: 'Helper Bot',
+            agent: 'claude',
+            paused: false,
+            linked: [],
+            chats: { count: 2, home: true }
+          },
+          { id: OTHER_BOT_ID, name: 'Reviewer Bot', agent: 'codex', paused: false, linked: [], chats: { count: 1 } },
+          { id: 'remote-bot', name: 'Far Bot', agent: 'claude', on: 'paired-server', chats: { count: 1 } }
+        ],
+        unreachable: []
+      })
+    }
+    const bot = flag('--bot')
+    if (bot !== BOT_ID && bot !== 'Helper Bot') {
+      if (bot === OTHER_BOT_ID) {
+        if (command === 'bot item list') return cliEnvelope({ items: [], counts: {} })
+        if (command === 'bot work list') return cliEnvelope({ items: [], workspaces: [] })
+      }
+      return JSON.stringify({
+        id: 'req',
+        ok: false,
+        error: { code: 'invalid_argument', message: `No bot named ${bot}` }
+      })
+    }
+    if (command === 'bot chats') {
+      return cliEnvelope({
+        bot: 'Helper Bot',
+        chats: [
+          {
+            id: WORK_CHAT,
+            title: 'Export work',
+            lastActivityAt: T0 + 28 * 60_000,
+            lastAsked: 'Ship the export button with a test.',
+            lastSaid: 'The export button is merged in PR #7.',
+            home: false,
+            closed: false
+          },
+          {
+            id: HOME_CHAT,
+            title: 'Home',
+            lastActivityAt: T0 + 5 * 60_000,
+            lastAsked: 'Good morning',
+            lastSaid: 'Morning.',
+            home: true,
+            closed: false
+          },
+          { id: '00000000-0000-4000-8000-00000000c0ff', title: 'Old chat', lastActivityAt: T0, closed: true }
+        ]
+      })
+    }
+    if (command === 'bot item list') {
+      const chat = flag('--chat')
+      return cliEnvelope({ items: items.filter((i) => !chat || i.chat.id === chat), counts: {} })
+    }
+    if (command === 'bot work list') {
+      return cliEnvelope({
+        items: [
+          {
+            id: 'work-1',
+            title: 'Build the export button',
+            agent: 'claude',
+            state: 'working',
+            dispatchId: WORKER_DISPATCH,
+            workspace: 'export-button',
+            server: null,
+            pr: null,
+            startedAt: T0 + 2 * 60_000,
+            source: { source: 'app', title: 'Export work' }
+          },
+          {
+            id: 'work-2',
+            title: 'Worker on a server',
+            agent: 'codex',
+            state: 'working',
+            dispatchId: 'ctx_0000000000fe',
+            workspace: 'remote-ws',
+            server: 'paired-server',
+            startedAt: T0
+          }
+        ],
+        botName: 'Helper Bot',
+        workspaces: [{ id: 'wl-worker', name: 'export-button', agent: 'agent working' }]
+      })
+    }
+    throw new Error(`unexpected orca ${args.join(' ')} (${options.workerWorkspace})`)
+  }
+  return { calls, runner }
+}

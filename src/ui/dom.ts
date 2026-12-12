@@ -66,7 +66,9 @@ const ICONS: Record<string, string> = {
   question: 'M12 2a10 10 0 1 0 0 20a10 10 0 1 0 0-20M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3M12 17h.01',
   alert: 'M12 3l10 18H2zM12 10v4M12 18h.01',
   open: 'M14 3h7v7M21 3l-9 9M19 14v7H3V5h7',
-  steps: 'M9 6h11M9 12h11M9 18h11M4 6l1 1l2-2M4 12l1 1l2-2M4 18h2'
+  steps: 'M9 6h11M9 12h11M9 18h11M4 6l1 1l2-2M4 12l1 1l2-2M4 18h2',
+  bot: 'M12 4V2M5 8h14v11H5zM9 13h.01M15 13h.01M2 13h3M19 13h3',
+  branch: 'M6 3v12M18 9a3 3 0 1 0 0-6a3 3 0 1 0 0 6M6 21a3 3 0 1 0 0-6a3 3 0 1 0 0 6M18 9a9 9 0 0 1-9 9'
 }
 
 export function icon(name: keyof typeof ICONS | string, size = 14): SVGSVGElement {

@@ -1,5 +1,5 @@
 // Builds the drawn timeline from turns and shots. Pure: unit-tested in Node.
-import type { CommitRef, Shot, TimelineData, Turn } from '../protocol'
+import type { CommitRef, Milestone, Shot, TimelineData, Turn } from '../protocol'
 import { dayKey, dayLabel, duration } from '../ui/format'
 
 export type TimelineItem =
@@ -11,6 +11,8 @@ export type TimelineItem =
   | { kind: 'fold'; id: string; ids: string[]; count: number; role: Turn['role']; open: boolean }
   | { kind: 'shot'; shot: Shot }
   | { kind: 'commit'; commit: CommitRef }
+  /** A bot chat's worker, pull request or item, on one line. */
+  | { kind: 'milestone'; milestone: Milestone }
 
 /** The one-click filters above the timeline. */
 export type TimelineFilter = 'all' | 'questions' | 'shots' | 'files' | 'commits'
@@ -40,13 +42,32 @@ export type TimelineOptions = {
   commits?: readonly CommitRef[]
   /** Only questions, shots, turns that wrote files, or commits; nothing folds then. */
   filter?: TimelineFilter
+  /** A bot chat's milestones, drawn in place (only under `All`). */
+  milestones?: readonly Milestone[]
 }
 
-type Entry = { at: number; turn?: Turn; shot?: Shot; commit?: CommitRef }
+type Entry = { at: number; turn?: Turn; shot?: Shot; commit?: CommitRef; milestone?: Milestone }
+
+/** A worker's `worker_done` mail and the CLI's record of that worker finishing are one event when this close. */
+export const SAME_EVENT_MS = 10 * 60 * 1000
+
+/**
+ * The turns of a bot chat to draw: a worker's `worker_done` mail is left out when a milestone
+ * already shows a worker finishing within `SAME_EVENT_MS` of it (the milestone has its report,
+ * pull request and workspace).
+ */
+export function withoutDoubledMail(turns: readonly Turn[], milestones: readonly Milestone[]): Turn[] {
+  const settled = milestones.filter((m) => m.kind === 'done' || m.kind === 'failed').map((m) => m.at)
+  if (!settled.length) return [...turns]
+  return turns.filter(
+    (t) => t.mail?.kind !== 'worker_done' || !settled.some((at) => Math.abs(at - t.at) <= SAME_EVENT_MS)
+  )
+}
 
 /** True when an entry shows under `filter`. */
 function shows(entry: Entry, filter: TimelineFilter): boolean {
   if (filter === 'all') return true
+  if (entry.milestone) return filter === 'questions' && entry.milestone.kind === 'ask'
   if (filter === 'questions') return !!entry.turn?.state
   if (filter === 'shots') return !!entry.shot
   if (filter === 'commits') return !!entry.commit
@@ -68,7 +89,7 @@ export function filterCount(
 }
 
 function foldable(turn: Turn): boolean {
-  return !turn.state
+  return !turn.state && !turn.mail
 }
 
 /**
@@ -87,7 +108,8 @@ export function buildTimeline(
   const entries: Entry[] = [
     ...turns.map((turn): Entry => ({ at: turn.at, turn })),
     ...shots.map((shot): Entry => ({ at: shot.at, shot })),
-    ...(options.commits ?? []).map((commit): Entry => ({ at: commit.at, commit }))
+    ...(options.commits ?? []).map((commit): Entry => ({ at: commit.at, commit })),
+    ...(options.milestones ?? []).map((milestone): Entry => ({ at: milestone.at, milestone }))
   ]
     .filter((entry) => shows(entry, filter))
     .sort((a, b) => b.at - a.at || (a.turn && b.turn ? (order.get(b.turn.id) ?? 0) - (order.get(a.turn.id) ?? 0) : 0))
@@ -105,6 +127,12 @@ export function buildTimeline(
     if (day !== lastDay) {
       items.push({ kind: 'date', key: day, label: dayLabel(entry.at, options.now) })
       lastDay = day
+    }
+    if (entry.milestone) {
+      items.push({ kind: 'milestone', milestone: entry.milestone })
+      lastAt = entry.at
+      i++
+      continue
     }
     if (entry.shot || entry.commit) {
       items.push(entry.shot ? { kind: 'shot', shot: entry.shot } : { kind: 'commit', commit: entry.commit! })

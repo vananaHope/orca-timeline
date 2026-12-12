@@ -1,0 +1,302 @@
+import { join } from 'node:path'
+import { assert, test } from 'orca/testing'
+import {
+  botHomeOf,
+  botQuestion,
+  chatMilestones,
+  chatWorkers,
+  mailOf,
+  markMail,
+  matchChats,
+  parseBotList,
+  parseChats,
+  parseItems,
+  parseItemShow,
+  parseWork,
+  pullUrl,
+  readBotJson,
+  type CliChat
+} from './bots.ts'
+import { parseEnvelope } from './orca-cli.ts'
+import { chatSessions } from './sessions.ts'
+import type { SessionInfo, Turn } from './protocol.ts'
+import {
+  BOT_ID,
+  fakeBotCli,
+  HOME_CHAT,
+  link,
+  sandbox,
+  T0,
+  WORK_CHAT,
+  WORKER_DISPATCH,
+  write,
+  writeBotHome
+} from './test-fixtures.ts'
+
+async function cli(args: string[], needsYou = false) {
+  const fake = fakeBotCli({ workerWorkspace: 'export-button', needsYou })
+  return parseEnvelope(await fake.runner(args))
+}
+
+test('bots: bot list keeps only this computer’s bots', async () => {
+  const bots = parseBotList(await cli(['bot', 'list', '--json']))
+  assert.deepEqual(
+    bots.map((b) => [b.id, b.name, b.agent, b.chats]),
+    [
+      [BOT_ID, 'Helper Bot', 'claude', 2],
+      ['00000000-0000-4000-8000-0000000000b2', 'Reviewer Bot', 'codex', 1]
+    ]
+  )
+  assert.deepEqual(parseBotList(null), [])
+  assert.deepEqual(parseBotList({ bots: [{ name: '' }, 'x', { name: 'Ok', host: 'ssh:a' }] }), [])
+})
+
+test('bots: chats are open ones, newest first, titled', async () => {
+  const chats = parseChats(await cli(['bot', 'chats', `--bot=${BOT_ID}`, '--json']))
+  assert.deepEqual(
+    chats.map((c) => [c.id, c.title, c.home]),
+    [
+      [WORK_CHAT, 'Export work', false],
+      [HOME_CHAT, 'Home', true]
+    ]
+  )
+  assert.deepEqual(
+    parseChats({
+      chats: [
+        { id: 'bad id with spaces', title: 'x' },
+        { id: 'ok', home: true }
+      ]
+    }),
+    [{ id: 'ok', title: 'Home Chat', home: true, lastActivityAt: 0, lastAsked: '', lastSaid: '', closed: false }]
+  )
+})
+
+test('bots: items read their workers, pull requests and Needs you question; a paired server’s worker is left out', async () => {
+  const items = parseItems(await cli(['bot', 'item', 'list', `--bot=${BOT_ID}`, '--json'], true))
+  const [done, asking] = items
+  assert.equal(done?.number, 7)
+  assert.deepEqual(
+    done?.dispatches.map((d) => [d.ref, d.state, d.report?.subject]),
+    [[WORKER_DISPATCH, 'completed', 'Export button done']]
+  )
+  assert.deepEqual(done?.prUrls, ['https://github.com/example/app/pull/7'])
+  assert.equal(asking?.status, 'needs_you')
+  assert.deepEqual(asking?.question?.decisions, [
+    {
+      question: 'Merge without the review?',
+      options: [
+        { label: 'Merge now', description: null, recommended: false },
+        { label: 'Wait for Monday', description: 'The reviewer is back then', recommended: true }
+      ],
+      multi: false
+    }
+  ])
+  assert.equal(asking?.question?.context, 'The reviewer is away.', 'the decision question shows once, with its options')
+  assert.equal(
+    parseItemShow({ item: { number: 3, title: 'T', status: 'needs_you', question: { text: 'Go?' } } })?.question?.gist,
+    'Go?'
+  )
+  assert.deepEqual(parseItems({ items: [{ number: -1 }, { number: 'x' }, null] }), [])
+})
+
+test('bots: a question’s text is masked before it reaches the panel', () => {
+  const secret = ['ghp', 'A'.repeat(36)].join('_')
+  const [item] = parseItems({
+    items: [
+      { number: 1, title: 't', status: 'needs_you', question: { text: `token=${secret}\nOk?`, gist: 'Ok?' }, links: [] }
+    ]
+  })
+  assert.ok(!item?.question?.context.includes(secret), item?.question?.context)
+})
+
+test('bots: work list keeps local workers and their workspace names', async () => {
+  const work = parseWork(await cli(['bot', 'work', 'list', `--bot=${BOT_ID}`, '--json']))
+  assert.deepEqual(
+    work.map((w) => [w.dispatchId, w.workspace, w.state, w.sourceTitle]),
+    [[WORKER_DISPATCH, 'export-button', 'working', 'Export work']]
+  )
+})
+
+test('bots: only GitHub pull requests become links the panel may open', () => {
+  assert.equal(pullUrl('example/app#7'), 'https://github.com/example/app/pull/7')
+  assert.equal(pullUrl('pr:example/app#7'), 'https://github.com/example/app/pull/7')
+  assert.equal(pullUrl('https://github.com/example/app/pull/7/files'), 'https://github.com/example/app/pull/7')
+  assert.equal(pullUrl({ url: 'https://github.com/example/app/pull/9' }), 'https://github.com/example/app/pull/9')
+  for (const bad of [
+    'javascript:alert(1)',
+    'https://evil.example/example/app/pull/7',
+    'http://github.com/example/app/pull/7',
+    'https://github.com.evil.example/a/b/pull/1',
+    'example/app#x',
+    '../../etc#1',
+    null
+  ]) {
+    assert.equal(pullUrl(bad), null)
+  }
+})
+
+test('bots: a bot home is ~/.orca/bots/<bot> or a folder with its own bot.json; links are refused', () => {
+  const box = sandbox()
+  try {
+    const home = writeBotHome(box.env)
+    assert.deepEqual(botHomeOf(home, box.env.platform), { root: home, id: BOT_ID, name: 'Helper Bot', agent: 'claude' })
+    assert.equal(botHomeOf(join(home, 'memory'), box.env.platform)?.name, 'Helper Bot', 'inside the home is the home')
+    const plain = join(box.root, 'plain')
+    write(join(plain, 'README.md'), '# x')
+    assert.equal(botHomeOf(plain, box.env.platform), null)
+    const own = join(box.root, 'own-bot')
+    write(join(own, 'bot.json'), JSON.stringify({ id: 'own-id', name: 'Own', agent: 'codex' }))
+    assert.equal(botHomeOf(own, box.env.platform)?.agent, 'codex')
+    const big = join(box.root, 'big')
+    write(join(big, 'bot.json'), JSON.stringify({ name: 'x'.repeat(70 * 1024) }))
+    assert.equal(readBotJson(big, box.env.platform), null)
+    const linked = join(box.root, 'linked')
+    write(join(linked, 'keep'), '')
+    if (link(join(own, 'bot.json'), join(linked, 'bot.json'), 'file')) {
+      assert.equal(readBotJson(linked, box.env.platform), null, 'a bot.json reached through a link is not read')
+    }
+    assert.equal(botHomeOf(null), null)
+  } finally {
+    box.dispose()
+  }
+})
+
+const session = (key: string, updatedAt: number, terminalId: string | null = null): SessionInfo => ({
+  key,
+  agent: 'claude',
+  sessionId: key.split(':')[1]!,
+  title: key,
+  createdAt: null,
+  updatedAt,
+  running: terminalId !== null,
+  state: null,
+  terminalId,
+  hasTranscript: true
+})
+
+const chat = (id: string, lastActivityAt: number, lastAsked = '', lastSaid = ''): CliChat => ({
+  id,
+  title: `chat ${id}`,
+  home: false,
+  lastActivityAt,
+  lastAsked,
+  lastSaid,
+  closed: false
+})
+
+test('bots: a chat is matched by its terminal, then by its last words, then by time; each session once', () => {
+  const sessions = [
+    session('claude:a', T0),
+    session('claude:b', T0 + 60_000, 'orca_session_id:CHAT-1'),
+    session('claude:c', T0 + 10 * 60_000)
+  ]
+  const tails: Record<string, { lastUser: string; lastAssistant: string; updatedAt: number }> = {
+    'claude:a': { lastUser: 'Fix the login page please', lastAssistant: 'Done.', updatedAt: T0 },
+    'claude:b': { lastUser: 'x', lastAssistant: 'y', updatedAt: T0 + 60_000 },
+    'claude:c': { lastUser: 'z', lastAssistant: 'w', updatedAt: T0 + 10 * 60_000 }
+  }
+  const matched = matchChats(
+    [
+      chat('chat-1', T0),
+      chat('chat-2', T0 + 99 * 60_000, '<system-reminder>r</system-reminder>Fix the login page please'),
+      chat('chat-3', T0 + 10 * 60_000 + 30_000),
+      chat('chat-4', T0 + 10 * 60_000 + 40_000)
+    ],
+    sessions,
+    (key) => tails[key] ?? null
+  )
+  assert.deepEqual(Object.fromEntries(matched), { 'chat-1': 'claude:b', 'chat-2': 'claude:a', 'chat-3': 'claude:c' })
+})
+
+test('bots: a bot home lists its chats first, titled as chats; a chat without a transcript still shows', () => {
+  const sessions = [session('claude:a', T0), session('claude:z', T0 - 60_000)]
+  const chats = [chat('chat-1', T0 + 5000), chat('chat-2', T0 - 1000)]
+  const listed = chatSessions(sessions, chats, new Map([['chat-1', 'claude:a']]), 'claude')
+  assert.deepEqual(
+    listed.map((s) => [s.key, s.title, s.chat?.id ?? null, s.hasTranscript]),
+    [
+      ['claude:a', 'chat chat-1', 'chat-1', true],
+      ['claude:chat-chat-2', 'chat chat-2', 'chat-2', false],
+      ['claude:z', 'claude:z', null, true]
+    ]
+  )
+})
+
+test('bots: agent mail in a chat becomes a mail row; words the person typed stay a prompt', () => {
+  assert.deepEqual(mailOf('✉ worker_done · 11111111: Export button done\nAdded it.'), {
+    kind: 'worker_done',
+    from: '11111111',
+    subject: 'Export button done'
+  })
+  assert.deepEqual(mailOf('✉ handoff · bot:Reviewer Bot: PR #7 merged'), {
+    kind: 'handoff',
+    from: 'bot:Reviewer Bot',
+    subject: 'PR #7 merged'
+  })
+  assert.equal(mailOf('Please ✉ me later'), null)
+  const turns: Turn[] = [
+    { id: 'u', role: 'user', agent: 'claude', at: 1, text: '✉ question · abc: Pick one?', tools: [] },
+    { id: 'a', role: 'assistant', agent: 'claude', at: 2, text: '✉ status · x: y', tools: [] }
+  ]
+  const marked = markMail(turns)
+  assert.equal(marked[0]?.mail?.kind, 'question')
+  assert.equal(marked[1]?.mail, undefined, 'only received mail, never the bot’s own words')
+})
+
+test('bots: a chat’s milestones: each worker started and settled, its pull request, items done and asking', async () => {
+  const items = parseItems(await cli(['bot', 'item', 'list', `--bot=${BOT_ID}`, `--chat=${WORK_CHAT}`], true))
+  const milestones = chatMilestones(items, (d) =>
+    d.ref === WORKER_DISPATCH ? { id: 'wl-worker', name: 'export-button', branch: 'feat/export', live: true } : null
+  )
+  assert.deepEqual(
+    milestones.map((m) => [m.kind, m.label]),
+    [
+      ['start', '⚙ Claude 작업 시작 · #7'],
+      ['done', '✓ Claude 완료 · #7 · Export button done'],
+      ['pr', '⎇ PR example/app#7 · #7'],
+      ['item', '✓ #7 완료 · Export button'],
+      ['ask', '? #8 질문 · The reviewer is away.']
+    ]
+  )
+  assert.equal(milestones[1]?.workspace?.live, true)
+  assert.equal(milestones[1]?.detail, 'Build the export button\n\nAdded the button.\nThe test passes.')
+  const failed = chatMilestones(
+    parseItems({
+      items: [
+        {
+          number: 2,
+          title: 'x',
+          status: 'in_progress',
+          links: [{ kind: 'dispatch', ref: 'ctx_1', state: 'failed', agent: 'codex', startedAt: 1, settledAt: 2 }]
+        }
+      ]
+    }),
+    () => null
+  )
+  assert.deepEqual(
+    failed.map((m) => [m.kind, m.label]),
+    [
+      ['start', '⚙ Codex 작업 시작 · #2'],
+      ['failed', '✗ Codex failed · #2']
+    ]
+  )
+})
+
+test('bots: a Needs you question carries its decisions and where to answer it', async () => {
+  const items = parseItems(await cli(['bot', 'item', 'list', `--bot=${BOT_ID}`], true))
+  const q = botQuestion('Helper Bot', items[1]!, { workspaceId: 'wl-bot', terminalId: null })
+  assert.equal(q?.id, 'Helper Bot#8')
+  assert.equal(q?.decisions[0]?.options[1]?.recommended, true)
+  assert.equal(q?.workspaceId, 'wl-bot')
+  assert.equal(botQuestion('Helper Bot', items[0]!, { workspaceId: null, terminalId: null }), null)
+})
+
+test('bots: a chat’s workers are the ones its items started or that it asked for', async () => {
+  const items = parseItems(await cli(['bot', 'item', 'list', `--bot=${BOT_ID}`, `--chat=${WORK_CHAT}`]))
+  const work = parseWork(await cli(['bot', 'work', 'list', `--bot=${BOT_ID}`]))
+  assert.deepEqual(
+    chatWorkers({ title: 'Export work' }, items, work).map((w) => w.id),
+    ['work-1']
+  )
+  assert.deepEqual(chatWorkers({ title: 'Home' }, [], work), [])
+})

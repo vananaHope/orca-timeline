@@ -8,7 +8,22 @@ export type StatusBarState = { text: string; tone: StatusBarTone; tooltip: strin
  * `? 2 waiting · 3 active` while agents need the person (warning when one is blocked, accent when
  * they only wait), `3 active` while they work, and a quiet `Timeline` when none runs.
  */
-export function statusBarState(agents: readonly { state: AgentState }[]): StatusBarState {
+export function statusBarState(
+  agents: readonly { state: AgentState }[],
+  bots: { needsYou: number; workers: number } | null = null
+): StatusBarState {
+  // A local bot's Needs you items come first: they wait on the person until answered in Orca.
+  if (bots && bots.needsYou > 0) {
+    const parts = [
+      `${bots.needsYou} needs you`,
+      bots.workers > 0 ? `${bots.workers} worker${bots.workers > 1 ? 's' : ''}` : null
+    ]
+    return {
+      text: `? ${parts.filter(Boolean).join(' · ')}`,
+      tone: 'accent',
+      tooltip: `Session Timeline: ${bots.needsYou} bot question${bots.needsYou > 1 ? 's' : ''} wait${bots.needsYou > 1 ? '' : 's'} on you${bots.workers ? `, ${bots.workers} worker${bots.workers > 1 ? 's' : ''} running` : ''}. Answer in the bot's chat. Click to open the Timeline.`
+    }
+  }
   const blocked = agents.filter((a) => a.state === 'blocked').length
   const waiting = agents.filter((a) => a.state === 'waiting').length + blocked
   const active = agents.filter((a) => a.state !== 'done').length

@@ -4,14 +4,15 @@ An Orca plugin that shows what your coding agents did in the focused workspace: 
 timeline of Claude Code, Codex and Antigravity sessions with injected noise removed, an Info Card summarized by
 Claude Haiku with the agent's checklist progress, the questions agents wait on and the agents that seem stuck, the
 files, commits and screenshots a session produced, a large view of one screenshot, and a before/after screenshot
-compare.
+compare. Focused on an Orca bot's home it follows that bot instead: its chats, the milestones of the work it
+dispatched, what its workers produced, and the questions it waits on you for.
 
 ## Features
 
 - **Timeline panel** (right sidebar, `Timeline`)
   - **Header**: session picker with agent badges (`CC` Claude Code, `CX` Codex, `AG` Antigravity) and a running
     dot (the most recently active session is picked automatically), `⚙` settings and `-` / `+` zoom. Under it one
-    live line counts the agents working and waiting in every workspace; a press opens **All active**.
+    live line counts the agents working and waiting in every workspace; a press opens **Bots & Workers**.
   - **Info Card**: goal, status and next step (Claude Haiku), then one stats line (`turns · files · commits · shots ·
 active time`), a segmented progress bar with `N of M steps done` taken from the agent's own checklist
     (`TodoWrite`, `TaskCreate` / `TaskUpdate`, `update_plan`, `update_steps`; a press lists the steps). Refresh
@@ -20,7 +21,7 @@ active time`), a segmented progress bar with `N of M steps done` taken from the 
     tool the agent waits on (with its options, the recommended one marked), or the last message of an agent that
     waits on you. Stuck: the agent is blocked, has worked with no activity for 15 minutes, or its last 3 tool calls
     failed. A press opens the details with **Copy** for the question and each answer, and **Focus terminal**.
-  - **Tabs** `Timeline [N]` · `Deliverables [N]` · `All active [N]`.
+  - **Tabs** `Timeline [N]` · `Deliverables [N]` · `Bots & Workers [N]`.
   - **Timeline**: filter chips `All` / `Questions` / `Shots` / `Files` / `Commits`; a time column, a vertical axis
     with dots, wavy markers for long gaps, commits and screenshot cards in place, and runs of turns folded behind
     `+N`. Each turn has a header line (who, its state, `More` and the sheet button), its text, and a light meta line
@@ -38,14 +39,44 @@ active time`), a segmented progress bar with `N of M steps done` taken from the 
   - **Deliverables**: `All` / `Shots` / `Files` / `Commits`. In Shots a press on a shot opens the shot sheet, and the
     compare button in a shot's corner marks it for the before/after picker, the inline slider and the large compare
     tab; Files opens a written file in an Orca editor or copies its path; Commits copy their hash.
-  - **All active (N)**: running agents of every workspace; click one to jump to its terminal or workspace.
+  - **Bots & Workers (N)**: the local bots and their running workers (in any mode, when the `orca` CLI answers),
+    then the running agents of every workspace; click one to jump to its chat, terminal or workspace.
   - **⚙ Settings** inside the panel (`orca.settings.set`) with the screenshot rule below, ready to copy for
     `CLAUDE.md` or `AGENTS.md`.
 - **Status bar**: `? 2 waiting · 3 active` while agents wait on you (warning tone when one is blocked), `3 active`
-  while they work, `Timeline` when nothing runs. A press toggles the sidebar.
+  while they work, `Timeline` when nothing runs. While a local bot waits on you it reads `? 1 needs you · 2 workers`
+  first. A press toggles the sidebar.
 - **Shot Compare editor**: a large before/after slider (drag, or `←` / `→`, Shift for bigger steps) with time
   badges, swap, fit / 1:1, and a side-by-side PNG export. Opened for one shot (**Open in tab**) it shows that shot
   alone with its title, time and note: Fit (`0`) or 100% (`1`), zoom with `+` / `−`, and Export of the image.
+
+## Bot mode
+
+When the focused workspace is an Orca bot's home (a folder with a `bot.json`, or one under `~/.orca/bots/`), the
+panel switches to **bot mode** by itself and shows `Bot · <name>` in its header. Any other workspace stays in
+workspace mode, exactly as above. What it adds comes from the `orca` CLI, read-only (see below and
+`docs/adr/0003-bot-mode-readonly-cli-and-worker-rollup.md`):
+
+- **Chats**: the session picker lists the bot's chats by title (`Home` / `Chat` tags), each matched to the
+  transcript recorded in its terminal; the chat active last is picked automatically.
+- **Milestones** between the turns of the You ↔ bot conversation: `⚙ Claude 작업 시작 · #12`,
+  `✓ Claude 완료 · #12 · <report subject>`, `⎇ PR owner/repo#34 · #12`, `✓ #12 완료 · <title>`, `? #12 질문 · …`. A
+  worker's own `worker_done` mail is hidden when a milestone already says the same. A press opens the details with
+  the report, the pull request and the worker's workspace and branch, and **Open workspace** / **Open PR** /
+  **Copy**.
+- **Deliverables** gather the chat's workers: their shots (one large, or two in the compare slider), the files they
+  wrote (tagged with the worker; open in an editor in the worker's workspace, or copy the path), their commits, and
+  the pull requests with the merge commit found in a registered repository (**Open PR** opens only
+  `https://github.com/<owner>/<repo>/pull/<n>`).
+- **Questions (N waiting)**: the blue pinned card lists the items of local bots that need you, and the status bar
+  reads `? N needs you · M workers`. A question opens with its options (the recommended one marked), **Copy** for
+  each option, a box to write your own answer and **Copy my answer**, and **Go to the chat**. The panel never
+  sends anything for you: you paste the answer in the bot's chat yourself.
+- **Bots & Workers** (the third tab): every local bot with its chats and waiting questions, and the running
+  workers with their state, workspace and pull request; a press jumps to the chat or the workspace.
+
+Without the `orca` CLI, or when it fails, bot mode still shows the chats' transcripts as a plain timeline, and
+Bots & Workers says why it is empty.
 
 ## What the timeline leaves out
 
@@ -111,6 +142,17 @@ The plugin runs as a `trusted-worker` (its own Node process with your user accou
 | `storage:own`     | cached summaries, hook-detected shots, the compare files it created            |
 | `settings:own`    | the settings below, also changed from the panel's `⚙`                          |
 
+- In bot mode it runs your installed `orca` CLI with five read-only commands only: `bot list`, `bot chats`,
+  `bot item list`, `bot item show` and `bot work list`, always with `--json` and values joined as `--flag=value`
+  (`--bot`, `--id`, `--chat`, `--status`, `--limit`, `--all`; a value may not start with `-` or hold control
+  characters). Anything else, such as `orchestration send` or `bot item set`, cannot be built. Only a verified
+  absolute `orca` is run (`orca.exe` on Windows, the Orca install folder first), without a shell, `windowsHide`,
+  killed after 8 seconds, at most 2 MiB of output, with the variables that tie a process to an Orca terminal or a
+  remote server (`ORCA_TERMINAL_HANDLE`, `ORCA_AGENT_SESSION_ID`, `ORCA_PAIRING_CODE`, …) removed. Set
+  `SESSION_TIMELINE_ORCA` to an absolute path to pick a specific binary. Remote bots, remote dispatches and workers
+  on a paired server are left out. Report text goes through the same masking as transcripts. A worker's file is
+  opened only after the same checks as above, plus: the worker still belongs to the chat, and Orca still lists its
+  workspace with the same id and path. A worker's shots are tied to the focused bot home like any other shot.
 - It never launches agents or types into terminals (no `agent:launch`, `terminal:send`) and makes no network calls.
   The status bar item is the manifest's own `statusBarItems` entry, updated with `statusBar.update`.
 - Transcripts and screenshots are only read. The only files it writes are temporary compare files in
@@ -173,7 +215,7 @@ The plugin runs as a `trusted-worker` (its own Node process with your user accou
 
 Haiku starts by itself only while the panel is visible with the Timeline tab open: the first time, then every
 `summaryEveryPrompts` new prompts, or right away after `summaryLanguage` changes. Changes that arrive while the
-panel is hidden, or shows Deliverables or All active, wait until the Timeline shows again; on Deliverables the
+panel is hidden, or shows Deliverables or Bots & Workers, wait until the Timeline shows again; on Deliverables the
 timeline itself (Questions, Stuck) still loads, so it is current as soon as the panel shows. Refresh (or **Session Timeline:
 Refresh summary of the latest session**) runs it at any time. Stopping the plugin stops a running summary. Without `claude`, or
 with the summary off, the card still shows the title, latest turns, stats and progress.
@@ -203,8 +245,10 @@ Layout:
 - `src/parsers/`: Claude Code, Codex and Antigravity transcript readers; `src/clean.ts`: the noise they remove
 - `src/activity.ts`: checklists, written files and questions in tool calls; `src/deliverables.ts`: files, stats,
   Questions and Stuck; `src/git.ts`: session commits; `src/statusbar.ts`: the status bar text
+- `src/orca-cli.ts`: the read-only `orca` runner; `src/bots.ts`: bot CLI parsers, chat matching, milestones,
+  questions; `src/rollup.ts`: bot overview and the workers' roll-up
 - `src/sessions.ts`, `src/shots.ts`, `src/summary.ts`, `src/redact.ts`, `src/compare.ts`, `src/exec.ts`
-- `src/panel/`: the Timeline panel (`view.ts` holds its pure helpers); `src/compare-editor/`: the Shot Compare
+- `src/panel/`: the Timeline panel (`view.ts`, `timeline.ts` and `bots.ts` hold its pure helpers); `src/compare-editor/`: the Shot Compare
   editor; `src/ui/`: shared UI
 - `GLOSSARY.md`, `docs/adr/`, `docs/agents/orchestration.md`
 

@@ -18,11 +18,14 @@ import {
   workspaceFiles,
   type ListedFile
 } from './deliverables.ts'
-import { runClaude, type ClaudeRunner } from './exec.ts'
+import { botHomeOf, chatMilestones, markMail, pullLabel, type BotHome } from './bots.ts'
+import { CommandError, runClaude, type ClaudeRunner } from './exec.ts'
 import { findImagePaths } from './extract.ts'
-import { runGit, sessionCommits, type GitRunner } from './git.ts'
+import { mergeCommit, runGit, sessionCommits, type GitRunner } from './git.ts'
+import { OrcaReader, runOrca, type OrcaRunner } from './orca-cli.ts'
+import { BotCenter, placeFolder, pullParts, repoRows, type ChatPlace } from './rollup.ts'
 import { jsonText, type ParsedTranscript } from './parsers/builder.ts'
-import { defaultEnv, expandHome, normalizePath, pathApi, type LocalEnv } from './paths.ts'
+import { defaultEnv, expandHome, normalizePath, pathApi, samePath, type LocalEnv } from './paths.ts'
 import type {
   AttentionItem,
   CommitRef,
@@ -32,7 +35,9 @@ import type {
   FileDeliverable,
   InfoCard,
   LinkRef,
+  Milestone,
   Progress,
+  PullRef,
   SessionInfo,
   Shot,
   TimelineData
@@ -57,6 +62,13 @@ export type WorkerDeps = {
   now: () => number
   /** Runs `git`; tests pass a fake. */
   git?: GitRunner
+  /** Runs the read-only `orca` CLI; without one, bot chats show their local transcripts only. */
+  orca?: OrcaRunner
+}
+
+/** Without an `orca` runner the CLI is simply not there: bot homes fall back to their transcripts. */
+const noOrca: OrcaRunner = async () => {
+  throw new CommandError('orca CLI not available', 'unavailable')
 }
 
 const HOOK_SHOTS_KEY = 'hookShots'
@@ -67,6 +79,14 @@ const SHOT_WINDOW_MS = 10 * 60 * 1000
 const TURN_BUDGET_BYTES = 352 * 1024
 const TIMELINE_SHOT_BUDGET_BYTES = 96 * 1024
 const TIMELINE_EXTRAS_BUDGET_BYTES = 48 * 1024
+/** A bot chat's milestones take this much of its turns' share of the answer. */
+const MILESTONE_BUDGET_BYTES = 32 * 1024
+const MAX_MILESTONES = 80
+/** Worker workspaces of one chat that its Deliverables read (files, commits, shots). */
+const MAX_ROLLUP_WORKERS = 8
+/** Pull request merge commits a chat's Deliverables look up in registered checkouts. */
+const MAX_ROLLUP_PRS = 12
+const MERGE_CACHE_MS = 60 * 1000
 /** Files, commits and links of the Deliverables tab. */
 const DELIVERABLES_BUDGET_BYTES = ANSWER_BUDGET_BYTES - 16 * 1024
 /** Commits and files a session's extras keep before the transcript changes or this time passes. */
@@ -147,7 +167,22 @@ export function createWorker(deps: WorkerDeps) {
 
   function activate(orca: OrcaWorkerApi): void {
     const log = (message: string) => orca.log(message)
-    const tracker = new SessionTracker({ host: orca.host, env: deps.env, log })
+    const platform = deps.env.platform
+    const cli = new OrcaReader(deps.orca ?? noOrca, deps.now)
+    const bots: BotCenter = new BotCenter({
+      cli,
+      now: deps.now,
+      platform,
+      rows: () => tracker.workspaceRows(),
+      agentsIn: async (workspaceId) => (await orca.host.call('agents.list', { workspaceId })).agents,
+      log
+    })
+    const tracker: SessionTracker = new SessionTracker({
+      host: orca.host,
+      env: deps.env,
+      log,
+      botChats: (home) => bots.chats(home)
+    })
     /** The images frames may read, by the random ids the worker gave them. */
     const registry = new ShotRegistry(deps.env.platform)
     /** Shots last listed, by id: what `compare.open` may name. */
@@ -256,6 +291,34 @@ export function createWorker(deps: WorkerDeps) {
       )
     }
 
+    type ChatContext = {
+      home: BotHome
+      items: Awaited<ReturnType<BotCenter['chatPlaces']>>['items']
+      places: ChatPlace[]
+    }
+    /**
+     * A bot chat's items and workers, when `key` is a chat of the focused bot home; null for a
+     * coding session. When the `orca` CLI cannot answer, a chat has no items and no workers.
+     */
+    const chatContext = async (focused: FocusedWorkspace, key: string): Promise<ChatContext | null> => {
+      const chat = tracker.chat(key)
+      const home = chat ? botHomeOf(focused.ref.path, platform) : null
+      if (!chat || !home) return null
+      try {
+        return { home, ...(await bots.chatPlaces(home, chat)) }
+      } catch (error) {
+        log(`bot chat ${chat.id} not read: ${error instanceof Error ? error.message : String(error)}`)
+        return { home, items: [], places: [] }
+      }
+    }
+
+    /** Live worker workspaces of a chat the worker may read: a local folder Orca lists, no bot home. */
+    const livePlaces = (ctx: ChatContext | null): { place: ChatPlace; folder: string }[] =>
+      (ctx?.places ?? [])
+        .map((place) => ({ place, folder: placeFolder(place, platform) }))
+        .filter((p): p is { place: ChatPlace; folder: string } => p.folder !== null)
+        .slice(0, MAX_ROLLUP_WORKERS)
+
     /** Shots of the focused workspace: the convention folder, the session's transcript, and hook detections. */
     const workspaceShots = async (
       focused: FocusedWorkspace | null,
@@ -298,7 +361,32 @@ export function createWorker(deps: WorkerDeps) {
         }
       }
       const auto = collectDetectedShots(detected, ref.path, deps.env.home, approver, deps.env.platform)
-      const shots = mergeShots([folder, auto], deps.env.platform).slice(0, MAX_LISTED_SHOTS)
+      // A bot chat adds its workers' shots: their project folders while they worked, and the images
+      // their transcripts name. Every id is still tied to the focused bot home.
+      const fromWorkers: Shot[][] = []
+      const ctx = key ? await chatContext(focused, key) : null
+      for (const { place, folder: workerFolder } of livePlaces(ctx)) {
+        const row = place.row!
+        const from = (place.startedAt ?? 0) - SHOT_WINDOW_MS
+        const to = (place.settledAt ?? deps.now()) + SHOT_WINDOW_MS
+        const base = workerFolder
+          .replace(/[\\/]+$/, '')
+          .split(/[\\/]/)
+          .pop()
+        const own = collectFolderShots(
+          conventionDirs(root, [row.project, row.name, base], platform),
+          approver,
+          platform
+        )
+        const images: DetectedImage[] = tracker
+          .folderTranscripts(workerFolder)
+          .flatMap((p) => p.imagePaths.map((image) => ({ ...image, source: 'transcript' as const })))
+        const seen = collectDetectedShots(images, workerFolder, deps.env.home, approver, platform)
+        fromWorkers.push(
+          [...own.filter((s) => s.at >= from && s.at <= to), ...seen].map((s) => ({ ...s, worker: row.name }))
+        )
+      }
+      const shots = mergeShots([folder, auto, ...fromWorkers], deps.env.platform).slice(0, MAX_LISTED_SHOTS)
       for (const id of listedShots.keys()) if (!registry.has(id)) listedShots.delete(id)
       for (const shot of shots) listedShots.set(shot.id, shot)
       return { shots, folder: dirs[0] ?? null }
@@ -311,6 +399,65 @@ export function createWorker(deps: WorkerDeps) {
      * by focus and session: `file.open` opens only one of them, and only while it is still that file.
      */
     const approvedFiles = new Map<string, Map<string, string>>()
+    /**
+     * The worker files each bot chat's Deliverables last listed, by focus and chat, then by worker
+     * and path: who each was then, and the worker workspace it is in.
+     */
+    const approvedWorkerFiles = new Map<string, Map<string, { identity: string; root: string; workspaceId: string }>>()
+    /** Merge commits found for a pull request in a checkout, kept a minute. */
+    const mergeCache = new Map<string, { at: number; value: Promise<CommitRef | null> }>()
+    const mergeOf = (path: string, number: number): Promise<CommitRef | null> => {
+      const key = `${path}#${number}`
+      const now = deps.now()
+      const hit = mergeCache.get(key)
+      if (hit && now - hit.at <= MERGE_CACHE_MS && now >= hit.at) return hit.value
+      const value = mergeCommit(path, number, deps.git ?? runGit, platform)
+      mergeCache.set(key, { at: now, value })
+      if (mergeCache.size > 100) mergeCache.delete(mergeCache.keys().next().value!)
+      return value
+    }
+
+    /**
+     * A bot chat's Deliverables rolled up from the workers it started: the files their tools wrote
+     * in their live workspaces, the commits made there while they worked, and the pull requests its
+     * items and workers link, with the merge commit a registered checkout holds.
+     */
+    const chatRollup = async (ctx: ChatContext) => {
+      const files: (ListedFile & { worker: string; root: string; workspaceId: string })[] = []
+      const commits: CommitRef[] = []
+      const now = deps.now()
+      for (const { place, folder } of livePlaces(ctx)) {
+        const parsed = tracker.folderTranscripts(folder)
+        const touches = parsed.flatMap((p) => p.files).sort((a, b) => b.at - a.at)
+        for (const f of workspaceFiles(touches, folder, platform)) {
+          files.push({ ...f, worker: place.id, root: folder, workspaceId: place.row!.id })
+        }
+        const started = place.startedAt ?? Math.min(...parsed.map((p) => p.startedAt ?? now), now)
+        const to = place.settledAt ? Math.min(now, place.settledAt + COMMIT_TAIL_MS) : now
+        const found = await sessionCommits(folder, started - COMMIT_LEAD_MS, to, deps.git ?? runGit, platform)
+        commits.push(...found.commits.map((c) => ({ ...c, source: place.row!.name })))
+      }
+      const urls = [
+        ...new Set([...ctx.items.flatMap((i) => i.prUrls), ...ctx.places.flatMap((p) => (p.prUrl ? [p.prUrl] : []))])
+      ].slice(0, MAX_ROLLUP_PRS)
+      const rows = urls.length ? await tracker.workspaceRows() : []
+      const prs: PullRef[] = []
+      for (const url of urls) {
+        const parts = pullParts(url)
+        let merged: CommitRef | null = null
+        for (const row of parts ? repoRows(parts.repo, rows, platform) : []) {
+          const found = await mergeOf(row.path, parts!.number)
+          if (found) {
+            merged = { ...found, source: row.name }
+            break
+          }
+        }
+        const item = ctx.items.find((i) => i.prUrls.includes(url))?.number ?? null
+        prs.push({ url, label: pullLabel(url), item, merged })
+      }
+      return { files, commits, prs, workers: BotCenter.sources(ctx.places) }
+    }
+
     /** Shots each session's timeline showed last, for the card's counts. */
     const shotCounts = new Map<string, number>()
 
@@ -342,7 +489,15 @@ export function createWorker(deps: WorkerDeps) {
       }
     }
 
-    orca.panels.handle('sessions.list', async () => within(await tracker.listSessions()))
+    orca.panels.handle('sessions.list', async () => {
+      const listed = await tracker.listSessions()
+      const home = botHomeOf(listed.workspace?.path ?? null, platform)
+      return within({
+        ...listed,
+        mode: home ? ('bot' as const) : ('workspace' as const),
+        bot: home ? { id: home.id, name: home.name, agent: home.agent } : null
+      })
+    })
 
     orca.panels.handle('session.timeline', async ({ key: asked, before }): Promise<TimelineData> => {
       const session = await focusedSession(asked)
@@ -352,8 +507,15 @@ export function createWorker(deps: WorkerDeps) {
       const parsed = tracker.transcript(key)
       const all = parsed?.turns ?? []
       const cursor = typeof before === 'number' && Number.isInteger(before) ? before : null
-      const { page, start } = pageBackward(all, cursor, TURN_BUDGET_BYTES)
-      const turns = page.map((t) => ({ ...t, tools: [...t.tools] }))
+      const chat = tracker.chat(key)
+      const { page, start } = pageBackward(
+        all,
+        cursor,
+        chat ? TURN_BUDGET_BYTES - MILESTONE_BUDGET_BYTES : TURN_BUDGET_BYTES
+      )
+      // A bot chat's agent mail (workers reporting, other bots replying) is drawn as milestone rows.
+      const copied = page.map((t) => ({ ...t, tools: [...t.tools] }))
+      const turns = chat ? markMail(copied) : copied
       const last = turns[turns.length - 1]
       if (
         cursor === null &&
@@ -371,11 +533,21 @@ export function createWorker(deps: WorkerDeps) {
         progress: null,
         stats: null
       }
+      let milestones: Milestone[] = []
+      if (cursor === null && chat) {
+        const ctx = await chatContext(focused, key)
+        if (ctx) {
+          const rows = chatMilestones(ctx.items, (d) => BotCenter.placeOf(ctx.places, d.ref, d.latest))
+          milestones = fitItem(rows.slice(-MAX_MILESTONES), MILESTONE_BUDGET_BYTES)
+        }
+      }
       if (cursor === null) {
         const listed = await workspaceShots(focused, key)
         const from = (parsed?.startedAt ?? info?.createdAt ?? 0) - SHOT_WINDOW_MS
         const to = (info?.running ? deps.now() : (parsed?.updatedAt ?? info?.updatedAt ?? deps.now())) + SHOT_WINDOW_MS
-        const inSession = listed.shots.filter((s) => s.source === 'transcript' || (s.at >= from && s.at <= to))
+        const inSession = listed.shots.filter(
+          (s) => s.source === 'transcript' || s.worker || (s.at >= from && s.at <= to)
+        )
         shots = pageForward(inSession, 0, TIMELINE_SHOT_BUDGET_BYTES).page
         shotCounts.set(key, inSession.length)
         const found = await sessionExtras(focused, key)
@@ -398,6 +570,7 @@ export function createWorker(deps: WorkerDeps) {
         turns,
         shots,
         ...extras,
+        ...(chat ? { milestones } : {}),
         userPromptCount: parsed?.userPromptCount ?? 0,
         olderCursor: start > 0 ? start : null,
         totalTurns: all.length,
@@ -432,27 +605,61 @@ export function createWorker(deps: WorkerDeps) {
       const links: LinkRef[] = (tracker.transcript(session.key)?.links ?? []).filter(
         (l) => typeof l.url === 'string' && l.url.length <= MAX_CARD_URL_CHARS && !isSensitiveUrl(l.url)
       )
+      const ctx = await chatContext(session.focused, session.key)
+      const rolled = ctx ? await chatRollup(ctx) : null
+      const commits = [...found.commits, ...(rolled?.commits ?? [])]
+        .filter((c, i, all) => all.findIndex((o) => o.hash === c.hash) === i)
+        .sort((a, b) => b.at - a.at)
+        .slice(0, 100)
       const answer = fitItem(
-        { files: publicFiles(found.files), commits: found.commits, links, git: found.git },
+        {
+          files: [
+            ...publicFiles(found.files),
+            ...(rolled?.files ?? []).map(({ identity: _i, root: _r, workspaceId: _w, ...f }) => f)
+          ],
+          commits,
+          links,
+          git: found.git || commits.length > 0,
+          ...(rolled ? { workers: rolled.workers, prs: rolled.prs } : {})
+        },
         DELIVERABLES_BUDGET_BYTES
       )
       // Approved for `file.open`: the files this answer lists, each as the file it is now.
-      const shown = new Set(answer.files.map((f) => f.path))
+      const shown = new Set(answer.files.map((f) => `${f.worker ?? ''}\n${f.path}`))
       const approvalKey = `${focusKey(session.focused)}|${session.key}`
       approvedFiles.delete(approvalKey)
       approvedFiles.set(
         approvalKey,
-        new Map(found.files.filter((f) => shown.has(f.path)).map((f) => [f.path, f.identity]))
+        new Map(found.files.filter((f) => shown.has(`\n${f.path}`)).map((f) => [f.path, f.identity]))
       )
       if (approvedFiles.size > 30) approvedFiles.delete(approvedFiles.keys().next().value!)
+      approvedWorkerFiles.delete(approvalKey)
+      if (rolled) {
+        approvedWorkerFiles.set(
+          approvalKey,
+          new Map(
+            rolled.files
+              .filter((f) => shown.has(`${f.worker}\n${f.path}`))
+              .map((f) => [
+                `${f.worker}\n${f.path}`,
+                { identity: f.identity, root: f.root, workspaceId: f.workspaceId }
+              ])
+          )
+        )
+        if (approvedWorkerFiles.size > 30) approvedWorkerFiles.delete(approvedWorkerFiles.keys().next().value!)
+      }
       return answer
     })
 
-    orca.panels.handle('file.open', async ({ key: asked, path }) => {
+    orca.panels.handle('file.open', async ({ key: asked, path, worker }) => {
       if (typeof path !== 'string' || !path || path.length > 4096) throw notOneOfItsFiles()
       const session = await focusedSession(asked)
       if (!session) throw notInWorkspace()
       const { focused, key } = session
+      if (worker !== undefined && worker !== null) {
+        if (typeof worker !== 'string' || worker.length > 200) throw notOneOfItsFiles()
+        return openWorkerFile(focused, key, worker, path)
+      }
       // Only a file the panel was shown in this session's Deliverables, and only while it is the file it was then.
       const listed = approvedFiles.get(`${focusKey(focused)}|${key}`)?.get(path)
       if (!listed) throw notOneOfItsFiles()
@@ -485,6 +692,48 @@ export function createWorker(deps: WorkerDeps) {
       }
       return { opened: true }
     })
+
+    /**
+     * A file a bot chat's worker wrote, opened in that worker's workspace: only one the chat's
+     * Deliverables listed, and only after checking again, never from a cache, that the bot home
+     * still has the focus, the chat is still listed, the workspace is still the same folder in
+     * `workspace.list`, a transcript there still names the file, and it is still the same file.
+     */
+    const openWorkerFile = async (
+      focused: FocusedWorkspace,
+      key: string,
+      worker: string,
+      path: string
+    ): Promise<{ opened: boolean }> => {
+      const listed = approvedWorkerFiles.get(`${focusKey(focused)}|${key}`)?.get(`${worker}\n${path}`)
+      if (!listed) throw notOneOfItsFiles()
+      const verify = async (): Promise<void> => {
+        const now = await tracker.focusedWorkspace()
+        if (
+          !now ||
+          focusKey(now) !== focusKey(focused) ||
+          !(await tracker.belongsToFocused(key, now, { fresh: true }))
+        ) {
+          throw notInWorkspace()
+        }
+        const row = (await tracker.workspaceRows()).find((r) => r.id === listed.workspaceId)
+        if (!row || !samePath(row.path, listed.root, platform)) throw notOneOfItsFiles()
+        const touches = tracker.folderTranscripts(listed.root).flatMap((p) => p.files)
+        if (!workspaceFiles(touches, listed.root, platform).some((f) => f.path === path)) throw notOneOfItsFiles()
+        if (workspaceFileIdentity(listed.root, path, platform) !== listed.identity) throw notOneOfItsFiles()
+      }
+      await verify()
+      await orca.host.call('editor.open', { workspaceId: listed.workspaceId, path })
+      return { opened: true }
+    }
+
+    orca.panels.handle('bots.overview', async (input) =>
+      within(
+        await bots.overview(
+          Boolean(input && typeof input === 'object' && (input as { force?: unknown }).force === true)
+        )
+      )
+    )
 
     orca.panels.handle('active.list', async () => within({ workspaces: await tracker.activeWorkspaces() }))
 
@@ -607,12 +856,23 @@ export function createWorker(deps: WorkerDeps) {
 
     // ---- status bar: who waits on the person, in every workspace, even while the panel is closed ----
     let statusShown = ''
+    let botsShown = ''
     let statusTimer: ReturnType<typeof setTimeout> | null = null
     let statusRunning: Promise<void> | null = null
     const updateStatusBar = async () => {
       if (closing || !orca.host.has('statusBar.update')) return
       const agents = (await tracker.activeWorkspaces()).flatMap((w) => w.agents)
-      const next = statusBarState(agents)
+      const overview = await bots.overview().catch(() => null)
+      const counts = overview?.available
+        ? {
+            needsYou: overview.questions.length,
+            workers: overview.workers.filter((w) => w.live && /working|running/i.test(w.state)).length
+          }
+        : null
+      const botStamp = JSON.stringify(counts)
+      if (counts && botStamp !== botsShown) orca.panels.post('bots.changed', counts)
+      botsShown = botStamp
+      const next = statusBarState(agents, counts)
       const stamp = JSON.stringify(next)
       if (stamp === statusShown || closing) return
       await orca.host.call('statusBar.update', { id: STATUS_BAR_ID, icon: 'activity', visible: true, ...next })
@@ -736,7 +996,7 @@ export function createWorker(deps: WorkerDeps) {
   return { activate, deactivate }
 }
 
-const worker = createWorker({ env: defaultEnv(), runner: runClaude, now: () => Date.now() })
+const worker = createWorker({ env: defaultEnv(), runner: runClaude, now: () => Date.now(), orca: runOrca })
 
 export default function activate(orca: OrcaWorkerApi): void {
   worker.activate(orca)

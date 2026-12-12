@@ -3,16 +3,23 @@ import type {
   ActiveWorkspace,
   AgentKind,
   AttentionItem,
+  BotQuestion,
+  BotRef,
+  BotsOverview,
   CommitRef,
   Deliverables,
   FileDeliverable,
   InfoCard,
+  Milestone,
+  PanelMode,
+  PullRef,
   SessionInfo,
   Shot,
   TimelineData,
   Turn,
   WorkspaceRef
 } from '../protocol'
+import { botsLine, isPullUrl, mailLine, milestoneTone, replyText, sourceTag } from './bots'
 import { copyText, h, icon } from '../ui/dom'
 import { ago, clock, duration, stamp } from '../ui/format'
 import { cachedThumb, dataUrlBytes, fillThumb, loadImage } from '../ui/images'
@@ -42,6 +49,7 @@ import {
   TIMELINE_FILTERS,
   toggleFold,
   ZOOM_LEVELS,
+  withoutDoubledMail,
   type TimelineFilter,
   type TimelineItem
 } from './timeline'
@@ -69,10 +77,20 @@ type Sheet =
   | { kind: 'settings' }
   /** One shot large, with the shots it steps through (← / →) in the order they were shown. */
   | { kind: 'shot'; shots: Shot[]; index: number }
+  /** A bot chat's milestone: the worker, its report, pull request and workspace. */
+  | { kind: 'milestone'; milestone: Milestone }
+  /** The local bots' Needs you questions, or one of them (by id). */
+  | { kind: 'botQuestions' }
+  | { kind: 'botQuestion'; id: string }
 
 type State = {
   tab: Tab
   view: 'session' | 'active'
+  /** `bot` while a bot home has the focus: chats, their workers and questions. */
+  mode: PanelMode
+  bot: BotRef | null
+  /** Every local bot, its questions and its workers; null until read. */
+  bots: BotsOverview | null
   workspace: WorkspaceRef | null
   sessions: SessionInfo[]
   selectedKey: string | null
@@ -105,6 +123,9 @@ type State = {
 const state: State = {
   tab: 'timeline',
   view: 'session',
+  mode: 'workspace',
+  bot: null,
+  bots: null,
   workspace: null,
   sessions: [],
   selectedKey: null,
@@ -199,7 +220,8 @@ function refreshSession(): void {
 }
 
 /** Sheets that show one session's details: they close when another session or workspace takes its place. */
-const sessionSheet = (sheet: Sheet) => sheet.kind !== 'settings'
+const sessionSheet = (sheet: Sheet) =>
+  sheet.kind !== 'settings' && sheet.kind !== 'botQuestions' && sheet.kind !== 'botQuestion'
 
 /** Forgets what the panel showed of the previous session: its timeline, card, open turns and sheets. */
 function resetSession() {
@@ -239,6 +261,8 @@ async function loadSessions() {
       (result.workspace?.id ?? result.workspace?.name) !== (state.workspace?.id ?? state.workspace?.name)
     state.workspace = result.workspace
     state.sessions = result.sessions
+    state.mode = result.mode ?? 'workspace'
+    state.bot = result.bot ?? null
     state.error = null
     if (workspaceChanged) {
       state.pinned = false
@@ -252,6 +276,7 @@ async function loadSessions() {
     state.loading = false
     render()
     refreshSession()
+    if (state.mode === 'bot' && !state.bots) void loadBots()
     await loadShots()
   } catch (error) {
     state.loading = false
@@ -360,6 +385,35 @@ async function loadShots(more = false) {
     if (seq !== shotsSeq || workspace !== shotsWorkspace) return
     state.error = message(error)
     render()
+  }
+}
+
+let botsSeq = 0
+/** Every local bot's questions and workers, read with the read-only `orca bot` commands. */
+async function loadBots(force = false) {
+  const seq = ++botsSeq
+  try {
+    const value = await orca.plugin.request('bots.overview', { force })
+    if (seq !== botsSeq) return
+    state.bots = value
+    render()
+  } catch (error) {
+    if (seq !== botsSeq) return
+    state.bots = { available: false, notice: message(error), bots: [], questions: [], workers: [], at: Date.now() }
+    render()
+  }
+}
+
+/** Opens a pull request in the browser: only a GitHub pull request address the worker made. */
+async function openPull(url: string) {
+  if (!isPullUrl(url)) return
+  // Orca opens links only from desktop isolated frames; elsewhere the link is copied instead.
+  if (!orca.shell) return copy(url, 'the pull request link')
+  try {
+    const result = await orca.shell.openExternal(url)
+    if (!result.opened && result.reason !== 'cancelled') toast('Could not open the pull request')
+  } catch (error) {
+    toast(`Could not open the pull request: ${message(error)}`)
   }
 }
 
@@ -485,7 +539,7 @@ async function openFile(file: FileDeliverable) {
   const key = state.selectedKey
   if (!key) return
   try {
-    await orca.plugin.request('file.open', { key, path: file.path })
+    await orca.plugin.request('file.open', { key, path: file.path, worker: file.worker ?? null })
   } catch (error) {
     toast(`Could not open ${file.name}: ${message(error)}`)
   }
@@ -578,7 +632,13 @@ function sessionPicker() {
       h(
         'span',
         { class: 'title' },
-        selected ? selected.title : state.workspace ? 'No sessions in this workspace yet' : 'No workspace focused'
+        selected
+          ? selected.title
+          : state.workspace
+            ? state.mode === 'bot'
+              ? 'No chats of this bot yet'
+              : 'No sessions in this workspace yet'
+            : 'No workspace focused'
       ),
       selected ? h('span', { class: 'meta' }, ago(selected.updatedAt, now)) : null,
       icon('chevron')
@@ -600,6 +660,7 @@ function sessionPicker() {
             },
             badge(s.agent),
             runDot(s),
+            s.chat ? h('span', { class: 'chat-tag' }, s.chat.home ? 'Home' : 'Chat') : null,
             h('span', { class: 'title' }, s.title),
             h('span', { class: 'meta' }, ago(s.updatedAt, now))
           )
@@ -610,10 +671,25 @@ function sessionPicker() {
   return row
 }
 
+/** `Bot · <name>` while a bot home has the focus: the picker lists its chats then. */
+function modeChip() {
+  if (state.mode !== 'bot') return null
+  return h(
+    'span',
+    {
+      class: 'mode-chip',
+      title: `Bot mode: the chats of ${state.bot?.name ?? 'this bot'}, their workers and questions`
+    },
+    icon('bot', 12),
+    h('span', { class: 'txt' }, state.bot?.name ?? 'Bot')
+  )
+}
+
 function topBar() {
   return h(
     'div',
     { class: 'top' },
+    modeChip(),
     sessionPicker(),
     h(
       'button',
@@ -642,14 +718,17 @@ function stripRow() {
         click: () => {
           state.view = state.view === 'active' ? 'session' : 'active'
           render()
-          if (state.view === 'active') void loadActive()
-          else viewChanged()
+          if (state.view === 'active') {
+            void loadActive()
+            void loadBots()
+          } else viewChanged()
         }
       }
     },
     h('span', { class: `live ${cls}` }),
     h('span', { class: 'txt' }, strip.text),
     strip.where ? h('span', { class: 'where' }, `· ${strip.where}`) : null,
+    botsLine(state.bots) ? h('span', { class: 'where' }, `· ${botsLine(state.bots)}`) : null,
     icon('next', 12)
   )
 }
@@ -683,17 +762,20 @@ function tabsRow() {
       {
         class: `tab ${state.view === 'active' ? 'on' : ''}`,
         role: 'tab',
+        'aria-label': 'Bots & Workers',
         'aria-selected': String(state.view === 'active'),
         on: {
           click: () => {
             state.view = 'active'
             render()
             void loadActive()
+            void loadBots()
           }
         }
       },
-      'All active',
-      count(activeCount)
+      h('span', { class: 'wide' }, 'Bots & Workers'),
+      h('span', { class: 'narrow' }, 'Bots'),
+      count(activeCount + (state.bots?.questions.length ?? 0))
     )
   )
 }
@@ -702,9 +784,11 @@ function tabsRow() {
 function attentionRow() {
   if (state.view !== 'session') return null
   const items = state.timeline?.attention ?? []
-  const questions = items.filter((i) => i.kind === 'question')
+  const botQuestions = state.mode === 'bot' ? (state.bots?.questions ?? []) : []
+  // In bot mode the bots' Needs you questions take the Questions pill: one blue card, not two.
+  const questions = botQuestions.length ? [] : items.filter((i) => i.kind === 'question')
   const stuck = items.filter((i) => i.kind === 'stuck')
-  if (!questions.length && !stuck.length) return null
+  if (!questions.length && !stuck.length && !botQuestions.length) return null
   const now = Date.now()
   const pill = (which: AttentionItem['kind'], list: AttentionItem[]) => {
     const since = Math.min(...list.map((i) => i.since))
@@ -727,9 +811,28 @@ function attentionRow() {
       icon('next', 12)
     )
   }
+  const botPill = () => {
+    const key = 'open:botQuestions'
+    const own = botQuestions.filter((q) => q.bot === state.bot?.name)
+    const first = own[0] ?? botQuestions[0]!
+    return h(
+      'button',
+      {
+        class: 'attn question',
+        title: "What your bots ask you: answer in the bot's chat",
+        [FOCUS_ATTR]: key,
+        on: { click: () => openSheet({ kind: 'botQuestions' }, key) }
+      },
+      icon('question', 13),
+      h('span', { class: 'txt' }, `Questions (${botQuestions.length} waiting)`),
+      h('span', { class: 'first' }, `${first.bot} #${first.item} · ${first.decisions[0]?.question ?? first.title}`),
+      icon('next', 12)
+    )
+  }
   return h(
     'div',
     { class: 'attn-row' },
+    botQuestions.length ? botPill() : null,
     questions.length ? pill('question', questions) : null,
     stuck.length ? pill('stuck', stuck) : null
   )
@@ -860,7 +963,12 @@ function shotCard(shot: Shot, thumbWidth: number, shots: Shot[]) {
       'div',
       { class: 'shot-meta' },
       h('div', { class: 'shot-title' }, shot.title, tag ? h('span', { class: 'sel-tag' }, tag) : null),
-      h('span', { class: 'src' }, shot.source === 'folder' ? 'folder shot' : 'detected shot'),
+      h(
+        'span',
+        { class: 'src' },
+        shot.source === 'folder' ? 'folder shot' : 'detected shot',
+        shot.worker ? ` · ${shot.worker}` : ''
+      ),
       shot.note ? h('div', { class: 'shot-note' }, shot.note) : null
     )
   )
@@ -993,9 +1101,67 @@ function timelineItem(item: TimelineItem) {
       )
     case 'commit':
       return commitRow(item.commit)
+    case 'milestone':
+      return milestoneRow(item.milestone)
     case 'turn':
-      return turnRow(item.turn)
+      return item.turn.mail ? mailRow(item.turn) : turnRow(item.turn)
   }
+}
+
+/** A bot chat's worker, pull request or item on one line; a press opens its details. */
+function milestoneRow(m: Milestone) {
+  const key = `milestone:${m.id}`
+  return h(
+    'li',
+    { class: `row milestone ${milestoneTone(m)}`, [ANCHOR_ATTR]: key },
+    h('time', { class: 't' }, clock(m.at)),
+    h('span', { class: 'dot small' }),
+    h(
+      'div',
+      { class: 'c' },
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'mile',
+          title: `${m.label}\nClick for the details`,
+          [FOCUS_ATTR]: key,
+          on: { click: () => openSheet({ kind: 'milestone', milestone: m }, key) }
+        },
+        h('span', { class: 'mtext' }, m.label),
+        m.workspace?.live ? h('span', { class: 'live-tag' }, 'live') : null
+      )
+    )
+  )
+}
+
+/** Agent mail a bot chat received (a worker done, another bot's reply) on one line; a press shows it whole. */
+function mailRow(t: Turn) {
+  const key = `turn:${t.id}`
+  const mail = t.mail!
+  const tone =
+    mail.kind === 'worker_done' ? 'ok' : mail.kind === 'escalation' ? 'bad' : mail.kind === 'question' ? 'ask' : 'info'
+  return h(
+    'li',
+    { class: `row milestone ${tone}`, [ANCHOR_ATTR]: key },
+    h('time', { class: 't' }, clock(t.at)),
+    h('span', { class: 'dot small' }),
+    h(
+      'div',
+      { class: 'c' },
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'mile',
+          title: `${mail.kind} from ${mail.from}\nClick to read the mail`,
+          [FOCUS_ATTR]: key,
+          on: { click: () => openSheet({ kind: 'turn', turn: t }, key) }
+        },
+        h('span', { class: 'mtext' }, mailLine(mail))
+      )
+    )
+  )
 }
 
 /** The timeline's shots in the order it draws them: what ← / → step through. */
@@ -1157,8 +1323,10 @@ function timelineView() {
     return h(
       'div',
       { class: 'empty' },
-      h('b', null, 'No agent sessions here yet'),
-      'Start Claude Code, Codex or Antigravity in this workspace and its timeline shows up here.'
+      h('b', null, state.mode === 'bot' ? 'No chats of this bot yet' : 'No agent sessions here yet'),
+      state.mode === 'bot'
+        ? 'Chat with the bot in Orca and its chats, workers and questions show up here.'
+        : 'Start Claude Code, Codex or Antigravity in this workspace and its timeline shows up here.'
     )
   }
   const parts: (Node | null)[] = [infoCard()]
@@ -1173,18 +1341,22 @@ function timelineView() {
         'div',
         { class: 'empty' },
         h('b', null, 'No local transcript'),
-        'Orca lists this session, but its conversation is not stored on this computer.'
+        data.session?.chat
+          ? 'This chat has no transcript on this computer yet: its workers and items still show below.'
+          : 'Orca lists this session, but its conversation is not stored on this computer.'
       )
     )
   }
   const level = ZOOM_LEVELS[state.zoom]!
   parts.push(filterChips(data))
-  const items = buildTimeline(data.turns, data.shots, {
+  const milestones = data.milestones ?? []
+  const items = buildTimeline(withoutDoubledMail(data.turns, milestones), data.shots, {
     now: Date.now(),
     gapMs: level.gapMs,
     expanded: state.expanded,
     commits: data.commits ?? [],
-    filter: state.filter
+    filter: state.filter,
+    milestones
   })
   if (state.filter !== 'all' && items.every((i) => i.kind === 'now' || i.kind === 'date')) {
     parts.push(h('div', { class: 'empty small' }, 'Nothing of this kind in the loaded turns.'))
@@ -1420,15 +1592,26 @@ function copyButton(text: string, what: string) {
   )
 }
 
+/** Which worker a deliverable came from, as a small tag; none for the chat's own. */
+function workerTag(worker: string | null | undefined) {
+  const workers = state.deliverables?.key === state.selectedKey ? state.deliverables.value.workers : undefined
+  const label = sourceTag(worker, workers)
+  return label ? h('span', { class: 'src-tag', title: `From the worker in ${label}` }, label) : null
+}
+
 function fileRow(file: FileDeliverable, now: number) {
   return h(
     'div',
     { class: 'drow' },
     h(
       'button',
-      { class: 'dmain', title: `Open ${file.path} in Orca`, on: { click: () => void openFile(file) } },
+      {
+        class: 'dmain',
+        title: `Open ${file.path} in Orca${file.worker ? ' (in its worker workspace)' : ''}`,
+        on: { click: () => void openFile(file) }
+      },
       icon('file', 13),
-      h('span', { class: 'dname' }, file.name),
+      h('span', { class: 'dname' }, file.name, workerTag(file.worker)),
       h('span', { class: 'dpath' }, file.path),
       h('span', { class: 'dmeta' }, `${file.kind === 'write' ? 'written' : 'edited'} · ${stamp(file.at, now)}`)
     ),
@@ -1444,11 +1627,42 @@ function commitItem(commit: CommitRef, now: number) {
       'div',
       { class: 'dmain static' },
       icon('commit', 13),
-      h('code', { class: 'dname' }, commit.short),
+      h(
+        'span',
+        { class: 'dname' },
+        h('code', { class: 'dhash' }, commit.short),
+        commit.source ? h('span', { class: 'src-tag' }, commit.source) : null
+      ),
       h('span', { class: 'dpath' }, commit.subject),
       h('span', { class: 'dmeta' }, `${commit.files} file${commit.files === 1 ? '' : 's'} · ${stamp(commit.at, now)}`)
     ),
     copyButton(commit.hash, `commit ${commit.short}`)
+  )
+}
+
+/** A pull request a bot chat's workers opened: a press opens it on GitHub; its merge commit under it. */
+function pullRow(pr: PullRef, now: number) {
+  return h(
+    'div',
+    { class: 'drow' },
+    h(
+      'button',
+      {
+        class: 'dmain',
+        title: `Open ${pr.label} on GitHub`,
+        disabled: !isPullUrl(pr.url),
+        on: { click: () => void openPull(pr.url) }
+      },
+      icon('branch', 13),
+      h('span', { class: 'dname' }, pr.label, pr.item !== null ? h('span', { class: 'src-tag' }, `#${pr.item}`) : null),
+      h(
+        'span',
+        { class: 'dpath' },
+        pr.merged ? `merged ${pr.merged.short} · ${pr.merged.subject}` : 'not merged in a registered checkout'
+      ),
+      pr.merged ? h('span', { class: 'dmeta' }, `${pr.merged.source ?? ''} · ${stamp(pr.merged.at, now)}`) : null
+    ),
+    copyButton(pr.url, 'the link')
   )
 }
 
@@ -1507,6 +1721,23 @@ function deliverablesView() {
     noSession
       ? h('p', { class: 'hint' }, 'No agent session here yet: the files and commits of one show up once it runs.')
       : null,
+    d.workers?.length
+      ? h(
+          'p',
+          { class: 'hint workers-line' },
+          `Rolled up from ${d.workers.length} worker${d.workers.length === 1 ? '' : 's'}: `,
+          d.workers.map((w) =>
+            h(
+              'span',
+              {
+                class: `src-tag ${w.live ? '' : 'gone'}`,
+                title: w.live ? 'Its workspace is open in Orca' : 'Its workspace is gone'
+              },
+              w.label
+            )
+          )
+        )
+      : null,
     f === 'all' || f === 'shots' ? section('Shots', state.shotsTotal, shotsSection(), null) : null,
     noSession
       ? null
@@ -1535,25 +1766,131 @@ function deliverablesView() {
             ),
             d.git ? 'No commits while this session ran.' : 'This workspace is not a Git checkout.'
           )
-        : null
+        : null,
+    noSession || !d.prs?.length || (f !== 'all' && f !== 'commits')
+      ? null
+      : section(
+          'Pull requests',
+          d.prs.length,
+          h(
+            'div',
+            { class: 'dlist' },
+            d.prs.map((x) => pullRow(x, now))
+          ),
+          null
+        )
   )
 }
 
 // ---------- drawing: All active ----------
 
-function activeView() {
-  if (!state.active.length) {
-    return h(
-      'div',
-      { class: 'empty' },
-      h('b', null, 'No agents running'),
-      'Agents running in any workspace show up here.'
-    )
+/** Each local bot: its open items, the questions it waits on you for, the workers it runs. */
+function botsSection(now: number) {
+  const overview = state.bots
+  if (!overview) return h('p', { class: 'hint' }, 'Reading your bots…')
+  if (!overview.available) {
+    return h('p', { class: 'hint' }, `Bots are not shown: ${overview.notice ?? 'the orca CLI did not answer'}.`)
   }
-  const now = Date.now()
+  const rows = overview.bots.map((bot) =>
+    h(
+      'button',
+      {
+        class: 'ws-agent bot-row',
+        disabled: !bot.workspaceId,
+        title: bot.workspaceId ? `Show ${bot.name}'s home` : 'Its home is not in the sidebar',
+        on: { click: () => bot.workspaceId && void jump(bot.workspaceId, null) }
+      },
+      icon('bot', 13),
+      h('span', { class: 'title' }, bot.name),
+      bot.needsYou ? h('span', { class: 'need' }, `? ${bot.needsYou}`) : null,
+      h(
+        'span',
+        { class: 'meta' },
+        [`${bot.openItems} open`, bot.working ? `${bot.working} working` : null, bot.paused ? 'paused' : null]
+          .filter(Boolean)
+          .join(' · ')
+      )
+    )
+  )
+  const workers = overview.workers.map((w) =>
+    h(
+      'div',
+      { class: 'drow' },
+      h(
+        'button',
+        {
+          class: 'ws-agent',
+          disabled: !w.workspaceId,
+          title: w.workspaceId ? `Show ${w.workspaceName ?? 'its workspace'}` : 'Its workspace is gone',
+          on: { click: () => w.workspaceId && void jump(w.workspaceId, null) }
+        },
+        h('span', { class: `live ${w.live && /working|running/i.test(w.state) ? 'working' : 'idle'}` }),
+        h('span', { class: 'title' }, w.title || w.workspaceName || w.id),
+        h(
+          'span',
+          { class: 'meta' },
+          [
+            w.bot,
+            w.workspaceName ? `${w.workspaceName}${w.branch ? ` (${w.branch})` : ''}` : null,
+            w.state,
+            w.startedAt ? ago(w.startedAt, now) : null
+          ]
+            .filter(Boolean)
+            .join(' · ')
+        )
+      ),
+      isPullUrl(w.prUrl)
+        ? h(
+            'button',
+            { class: 'iconbtn', title: 'Open its pull request', on: { click: () => void openPull(w.prUrl!) } },
+            icon('branch', 13)
+          )
+        : null
+    )
+  )
   return h(
     'div',
     null,
+    h('section', { class: 'ws' }, h('h3', null, 'Bots', count(overview.bots.length)), rows),
+    overview.questions.length
+      ? h(
+          'button',
+          {
+            class: 'attn question block',
+            [FOCUS_ATTR]: 'open:botQuestions:active',
+            on: { click: () => openSheet({ kind: 'botQuestions' }, 'open:botQuestions:active') }
+          },
+          icon('question', 13),
+          h('span', { class: 'txt' }, `Questions (${overview.questions.length} waiting)`),
+          icon('next', 12)
+        )
+      : null,
+    h(
+      'section',
+      { class: 'ws' },
+      h('h3', null, 'Workers', count(workers.length)),
+      workers.length ? h('div', { class: 'dlist' }, workers) : h('p', { class: 'hint' }, 'No worker started by a bot.')
+    ),
+    overview.notice ? h('p', { class: 'hint' }, overview.notice) : null
+  )
+}
+
+function activeView() {
+  const now = Date.now()
+  const bots = botsSection(now)
+  if (!state.active.length) {
+    return h(
+      'div',
+      null,
+      bots,
+      h('div', { class: 'empty' }, h('b', null, 'No agents running'), 'Agents running in any workspace show up here.')
+    )
+  }
+  return h(
+    'div',
+    null,
+    bots,
+    h('h3', { class: 'active-head' }, 'Running agents'),
     state.active.map((ws) =>
       h(
         'section',
@@ -1723,6 +2060,187 @@ function turnSheet(t: Turn) {
           })
         )
       : null
+  )
+}
+
+/** A milestone's details: the worker's report, its pull request, and a way to its live workspace. */
+function milestoneSheet(m: Milestone) {
+  const now = Date.now()
+  const ws = m.workspace
+  return h(
+    'div',
+    { class: 'turn-sheet' },
+    h('div', { class: 'attn-title' }, m.label),
+    h(
+      'div',
+      { class: 'meta' },
+      stamp(m.at, now),
+      m.item !== null ? [h('span', { class: 'sep' }, '·'), `item #${m.item}`] : null,
+      m.agent ? [h('span', { class: 'sep' }, '·'), m.agent] : null
+    ),
+    ws
+      ? h(
+          'div',
+          { class: 'card-row' },
+          icon('terminal', 13),
+          h(
+            'div',
+            null,
+            h('span', { class: 'k' }, 'Workspace'),
+            [ws.name, ws.branch].filter(Boolean).join(' · '),
+            ws.live ? h('span', { class: 'live-tag' }, 'live') : h('span', { class: 'src-tag gone' }, 'gone')
+          )
+        )
+      : null,
+    m.detail ? h('div', { class: 'full-text' }, richText(m.detail)) : null,
+    h(
+      'div',
+      { class: 'actions' },
+      ws?.live && ws.id
+        ? h(
+            'button',
+            { class: 'btn primary', on: { click: () => void jump(ws.id!, null) } },
+            icon('terminal', 13),
+            'Open workspace'
+          )
+        : null,
+      isPullUrl(m.prUrl)
+        ? h('button', { class: 'btn', on: { click: () => void openPull(m.prUrl!) } }, icon('branch', 13), 'Open PR')
+        : null,
+      m.detail
+        ? h(
+            'button',
+            { class: 'btn', on: { click: () => void copy(m.detail!, 'the report') } },
+            icon('copy', 13),
+            'Copy'
+          )
+        : null
+    )
+  )
+}
+
+/** The local bots' Needs you questions, oldest first; a press opens one. */
+function botQuestionsSheet() {
+  const questions = state.bots?.questions ?? []
+  if (!questions.length) return h('div', { class: 'empty' }, 'No bot waits on you now.')
+  const now = Date.now()
+  return [
+    h('p', { class: 'hint' }, "Session Timeline never answers for you: copy an answer, then reply in the bot's chat."),
+    ...questions.map((q) => {
+      const key = `botq:${q.id}`
+      return h(
+        'button',
+        {
+          class: 'attn-card question qbtn',
+          [FOCUS_ATTR]: key,
+          on: { click: () => openSheet({ kind: 'botQuestion', id: q.id }, key) }
+        },
+        h(
+          'div',
+          { class: 'attn-head' },
+          icon('question', 14),
+          h('span', { class: 'plain' }, `${q.bot} · #${q.item}`),
+          h('time', null, `${duration(now - q.since)} ago`)
+        ),
+        h('div', { class: 'attn-title' }, q.decisions[0]?.question ?? q.title),
+        h('div', { class: 'hint' }, q.title)
+      )
+    })
+  ]
+}
+
+/** What the person types as their own answer, per question, kept across redraws. */
+const answerDrafts = new Map<string, string>()
+
+/** One bot question: its context, each decision's choices to copy, an answer of one's own, and the way to the chat. */
+function botQuestionSheet(id: string) {
+  const q: BotQuestion | undefined = state.bots?.questions.find((x) => x.id === id)
+  if (!q) return h('div', { class: 'empty' }, 'This question is answered or no longer waits.')
+  const now = Date.now()
+  const draft = h('textarea', {
+    class: 'answer',
+    rows: 3,
+    placeholder: 'Write your own answer…',
+    [FOCUS_ATTR]: `answer:${q.id}`,
+    on: { input: (event: Event) => answerDrafts.set(q.id, (event.target as HTMLTextAreaElement).value) }
+  }) as HTMLTextAreaElement
+  draft.value = answerDrafts.get(q.id) ?? ''
+  return h(
+    'article',
+    { class: 'attn-card question' },
+    h(
+      'div',
+      { class: 'attn-head' },
+      icon('question', 14),
+      h('span', { class: 'plain' }, `${q.bot} · #${q.item}${q.chatTitle ? ` · ${q.chatTitle}` : ''}`),
+      h('time', null, `${duration(now - q.since)} ago`)
+    ),
+    h('div', { class: 'attn-title' }, q.title),
+    q.context ? h('div', { class: 'full-text' }, richText(q.context)) : null,
+    q.decisions.map((d) =>
+      h(
+        'section',
+        { class: 'decision' },
+        h(
+          'div',
+          { class: 'qline' },
+          h('b', null, d.question),
+          d.multi ? h('span', { class: 'chip' }, 'pick several') : null
+        ),
+        d.options.length
+          ? h(
+              'ul',
+              { class: 'options' },
+              d.options.map((o) =>
+                h(
+                  'li',
+                  null,
+                  h(
+                    'div',
+                    { class: 'opt' },
+                    h('b', null, o.label),
+                    o.recommended ? h('span', { class: 'rec' }, 'Recommended') : null,
+                    o.description ? h('div', { class: 'hint' }, o.description) : null
+                  ),
+                  copyButton(replyText(q.decisions, d, o), 'the answer')
+                )
+              )
+            )
+          : h('p', { class: 'hint' }, 'No quick replies: answer in your own words.')
+      )
+    ),
+    draft,
+    h(
+      'div',
+      { class: 'actions' },
+      h(
+        'button',
+        {
+          class: 'btn',
+          on: {
+            click: () => {
+              const text = (answerDrafts.get(q.id) ?? '').trim()
+              if (text) void copy(text, 'your answer')
+              else toast('Write an answer first')
+            }
+          }
+        },
+        icon('copy', 13),
+        'Copy my answer'
+      ),
+      h(
+        'button',
+        {
+          class: 'btn primary',
+          disabled: !q.workspaceId,
+          title: q.terminalId ? "Focus the bot's chat to answer as you" : "Show the bot's home to answer in its chat",
+          on: { click: () => q.workspaceId && void jump(q.workspaceId, q.terminalId) }
+        },
+        icon('terminal', 13),
+        q.terminalId ? 'Go to the chat' : "Go to the bot's home"
+      )
+    ),
+    h('p', { class: 'hint' }, "Answers are never sent from here: reply in the bot's chat, as you.")
   )
 }
 
@@ -1981,13 +2499,16 @@ function sheetTitle(sheet: Sheet): string {
   if (sheet.kind === 'attention') return sheet.which === 'question' ? 'Questions' : 'Stuck'
   if (sheet.kind === 'progress') return 'Checklist'
   if (sheet.kind === 'shot') return `Shot ${sheet.index + 1} of ${sheet.shots.length}`
+  if (sheet.kind === 'milestone') return 'Milestone'
+  if (sheet.kind === 'botQuestions') return 'Questions from your bots'
+  if (sheet.kind === 'botQuestion') return 'Question'
   return 'Settings'
 }
 
 /** The text field the person types in inside `root`, with its selection, to give back after a rebuild. */
 function typingIn(root: HTMLElement): { key: string; start: number | null; end: number | null } | null {
   const el = document.activeElement
-  if (!(el instanceof HTMLInputElement) || !root.contains(el)) return null
+  if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) || !root.contains(el)) return null
   const key = el.getAttribute(FOCUS_ATTR)
   if (!key) return null
   try {
@@ -1999,7 +2520,7 @@ function typingIn(root: HTMLElement): { key: string; start: number | null; end: 
 
 function restoreTyping(root: HTMLElement, typing: ReturnType<typeof typingIn>) {
   if (!typing) return
-  const el = [...root.querySelectorAll<HTMLInputElement>(`input[${FOCUS_ATTR}]`)].find(
+  const el = [...root.querySelectorAll<HTMLInputElement>(`input[${FOCUS_ATTR}], textarea[${FOCUS_ATTR}]`)].find(
     (input) => input.getAttribute(FOCUS_ATTR) === typing.key
   )
   if (!el) return
@@ -2041,7 +2562,13 @@ function drawSheet() {
           ? progressSheet()
           : sheet.kind === 'shot'
             ? shotSheet(sheet)
-            : settingsSheet()
+            : sheet.kind === 'milestone'
+              ? milestoneSheet(sheet.milestone)
+              : sheet.kind === 'botQuestions'
+                ? botQuestionsSheet()
+                : sheet.kind === 'botQuestion'
+                  ? botQuestionSheet(sheet.id)
+                  : settingsSheet()
   const nodes = Array.isArray(content) ? content : [content]
   if (nodes.length !== sheetBody.childNodes.length || nodes.some((n, i) => sheetBody.childNodes[i] !== n)) {
     const typing = typingIn(sheetBody)
@@ -2134,6 +2661,7 @@ export function start(): void {
     void loadShots()
     refreshSession()
   })
+  orca.plugin.on('bots.changed', () => void loadBots())
   orca.plugin.on('summary.updated', (card) => {
     if (card.key !== state.selectedKey) return
     state.card = card
@@ -2182,4 +2710,5 @@ export function start(): void {
   }, ATTENTION_TICK_MS)
   void loadSessions()
   void loadActive()
+  void loadBots()
 }
