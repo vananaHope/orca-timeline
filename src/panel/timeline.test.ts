@@ -1,0 +1,155 @@
+import { assert, test } from 'orca/testing'
+import type { Shot, Turn } from '../protocol'
+import { ago, dayLabel, duration } from '../ui/format'
+import { clampPercent, keyStep } from '../ui/slider'
+import { canSummarize, isFrameVisible, loadSessionParts, TimelineRefreshGate, type PanelView } from './refresh'
+import { buildTimeline, mergeTurnPages } from './timeline'
+
+const BASE = new Date(2026, 11, 12, 9, 0).getTime()
+const min = (m: number) => BASE + m * 60_000
+
+function turn(id: number, role: Turn['role'], m: number, state?: Turn['state']): Turn {
+  return {
+    id: `t${id}`,
+    role,
+    agent: 'claude',
+    at: min(m),
+    text: `${role} ${id}`,
+    tools: [],
+    ...(state ? { state } : {})
+  }
+}
+
+const shot: Shot = {
+  id: 'c2hvdA',
+  fileName: 'a.png',
+  path: '/a.png',
+  title: 'Shot',
+  note: '',
+  url: null,
+  at: min(16),
+  mime: 'image/png',
+  size: 1,
+  source: 'folder'
+}
+
+function kinds(items: ReturnType<typeof buildTimeline>): string[] {
+  return items.map((i) =>
+    i.kind === 'turn' ? i.turn.id : i.kind === 'fold' ? `+${i.count}` : i.kind === 'gap' ? `gap${i.label}` : i.kind
+  )
+}
+
+test('timeline: newest first with Now, a date header, gap markers and shots in place', () => {
+  const turns = [turn(0, 'user', 0), turn(1, 'assistant', 1), turn(2, 'user', 80), turn(3, 'assistant', 81)]
+  const items = buildTimeline(turns, [shot], { now: min(90), gapMs: 20 * 60_000, expanded: new Set() })
+  assert.deepEqual(kinds(items), ['now', 'date', 't3', 't2', 'gap(1h 4m)', 'shot', 't1', 't0'])
+})
+
+test('timeline: consecutive turns of one speaker fold behind +N and open on demand', () => {
+  const turns = [turn(0, 'user', 0), turn(1, 'assistant', 1), turn(2, 'assistant', 2), turn(3, 'assistant', 3)]
+  const folded = buildTimeline(turns, [], { now: min(5), gapMs: 60 * 60_000, expanded: new Set() })
+  assert.deepEqual(kinds(folded), ['now', 'date', 't3', '+2', 't0'])
+  const open = buildTimeline(turns, [], { now: min(5), gapMs: 60 * 60_000, expanded: new Set(['fold-t3']) })
+  assert.deepEqual(kinds(open), ['now', 'date', 't3', 't2', 't1', 't0'])
+})
+
+test('timeline: a turn that asks or waits is never folded away', () => {
+  const turns = [
+    turn(0, 'assistant', 0),
+    turn(1, 'assistant', 1, 'asked'),
+    turn(2, 'assistant', 2),
+    turn(3, 'assistant', 3)
+  ]
+  const items = buildTimeline(turns, [], { now: min(5), gapMs: 60 * 60_000, expanded: new Set() })
+  assert.deepEqual(kinds(items), ['now', 'date', 't3', '+1', 't1', 't0'])
+})
+
+test('timeline: one header per day', () => {
+  const turns = [turn(0, 'user', -24 * 60), turn(1, 'user', 0)]
+  const items = buildTimeline(turns, [], { now: min(1), gapMs: 60 * 60_000, expanded: new Set() })
+  assert.deepEqual(
+    items.filter((i) => i.kind === 'date').map((i) => (i.kind === 'date' ? i.label : '')),
+    ['Today', 'Yesterday']
+  )
+})
+
+test('format: durations, relative times, day labels', () => {
+  assert.equal(duration(62 * 60_000), '1h 2m')
+  assert.equal(duration(45 * 60_000), '45m')
+  assert.equal(duration(51 * 3_600_000), '2d 3h')
+  assert.equal(ago(min(0), min(0) + 10_000), 'just now')
+  assert.equal(ago(min(0), min(125)), '2h ago')
+  assert.equal(dayLabel(new Date(2026, 11, 9).getTime(), min(0)), 'Wed, Dec 9')
+})
+
+test('slider: keyboard steps and bounds', () => {
+  assert.equal(keyStep('ArrowLeft', false, 50), 48)
+  assert.equal(keyStep('ArrowRight', true, 95), 100)
+  assert.equal(keyStep('Home', false, 40), 0)
+  assert.equal(keyStep('a', false, 40), null)
+  assert.equal(clampPercent(-5), 0)
+  assert.equal(clampPercent(Number.NaN), 50)
+})
+
+test('refresh: Haiku may start only while the Timeline tab shows in a visible panel', () => {
+  const view = (over: Partial<PanelView> = {}): PanelView => ({
+    visible: true,
+    view: 'session',
+    tab: 'timeline',
+    ...over
+  })
+  assert.equal(canSummarize(view()), true)
+  assert.equal(canSummarize(view({ visible: false })), false, 'hidden (whenHidden: keep)')
+  assert.equal(canSummarize(view({ tab: 'shots' })), false, 'Shots tab')
+  assert.equal(canSummarize(view({ view: 'active' })), false, 'All active')
+  assert.equal(isFrameVisible({ visibilityState: 'visible' }, { innerWidth: 320, innerHeight: 600 }), true)
+  assert.equal(isFrameVisible({ visibilityState: 'hidden' }, { innerWidth: 320, innerHeight: 600 }), false)
+  assert.equal(isFrameVisible({ visibilityState: 'visible' }, { innerWidth: 0, innerHeight: 0 }), false)
+})
+
+test('refresh: changes heard while the Timeline is out of sight load once, when it shows again', () => {
+  const gate = new TimelineRefreshGate()
+  const shown: PanelView = { visible: true, view: 'session', tab: 'timeline' }
+  assert.equal(gate.request(shown), true, 'visible Timeline: load now')
+  assert.equal(gate.request({ ...shown, visible: false }), false, 'hidden: kept')
+  assert.equal(gate.request({ ...shown, tab: 'shots' }), false, 'Shots: kept')
+  assert.equal(gate.request({ ...shown, view: 'active' }), false, 'All active: kept')
+  assert.equal(gate.hasPending, true)
+  assert.equal(gate.resume({ ...shown, tab: 'shots' }), false, 'still not on Timeline')
+  assert.equal(gate.resume(shown), true, 'back on Timeline: one load')
+  assert.equal(gate.resume(shown), false, 'nothing kept any more')
+  assert.equal(gate.hasPending, false)
+})
+
+test('pages: a refreshed first page keeps the older turns the person loaded', () => {
+  const older = [turn(0, 'user', 0), turn(1, 'assistant', 1), turn(2, 'user', 2)]
+  const newer = [turn(2, 'user', 2), turn(3, 'assistant', 3)]
+  assert.deepEqual(
+    mergeTurnPages(older, newer).map((t) => t.id),
+    ['t0', 't1', 't2', 't3']
+  )
+  assert.deepEqual(
+    mergeTurnPages([], newer).map((t) => t.id),
+    ['t2', 't3']
+  )
+})
+
+test('refresh: a failed summary never keeps the timeline from showing, nor the other way round', async () => {
+  const failed = await loadSessionParts(
+    async () => ({ turns: 3 }),
+    async () => {
+      throw new Error('summary answer too large')
+    }
+  )
+  assert.deepEqual(failed.timeline, { turns: 3 })
+  assert.equal(failed.card, null)
+  assert.match(String(failed.cardError), /too large/)
+  assert.equal(failed.timelineError, null)
+  const noTimeline = await loadSessionParts(
+    () => Promise.reject(new Error('not in the focused workspace')),
+    async () => ({ goal: 'g' })
+  )
+  assert.equal(noTimeline.timeline, null)
+  assert.deepEqual(noTimeline.card, { goal: 'g' })
+  assert.match(String(noTimeline.timelineError), /focused workspace/)
+})

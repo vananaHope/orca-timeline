@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Format and types
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      # .orca/types is never committed: fetch the typings of the latest stablyai/orca release.
+      - name: Resolve latest Orca release
+        id: orca-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$(gh api repos/stablyai/orca/releases/latest --jq '.tag_name // empty')"
+          version="${tag#v}"
+          if [[ -z "${version}" || ! "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Failed to resolve a valid Orca release version from tag '${tag}'"
+            exit 1
+          fi
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+      - name: Fetch Orca typings
+        run: bash scripts/orca-types.sh .
+        env:
+          ORCA_VERSION: ${{ steps.orca-release.outputs.version }}
+      - run: npm run check

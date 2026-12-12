@@ -1,0 +1,107 @@
+{
+  "manifestVersion": 2,
+  "id": "session-timeline",
+  "name": "Session Timeline",
+  "version": "0.1.0",
+  "description": "A sidebar timeline of your Claude Code, Codex and Antigravity sessions in the focused workspace: a Claude Haiku info card, PR and issue badges, shared links, and screenshots you can compare before and after.",
+  "author": {
+    "name": "vananaHope",
+    "url": "https://github.com/vananaHope"
+  },
+  "repository": "https://github.com/vananaHope/orca-timeline",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.291"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "timeline",
+        "title": "Timeline",
+        "icon": "activity",
+        "entry": "src/panel/main.ts",
+        "ui": "html",
+        "whenHidden": "keep"
+      }
+    ],
+    "customEditors": [
+      {
+        "id": "shot-compare",
+        "title": "Shot Compare",
+        "extensions": [".shotcompare.json"],
+        "entry": "src/compare-editor/main.ts",
+        "contentKind": "text",
+        "frame": "isolated"
+      }
+    ],
+    "commands": [
+      {
+        "id": "session-timeline.toggleSidebar",
+        "title": "Session Timeline: Toggle right sidebar",
+        "action": "sidebar.right.toggle"
+      },
+      {
+        "id": "session-timeline.refreshSummary",
+        "title": "Session Timeline: Refresh summary of the latest session",
+        "when": "workspace"
+      },
+      {
+        "id": "session-timeline.cleanupCompare",
+        "title": "Session Timeline: Remove temporary compare files"
+      }
+    ],
+    "events": [
+      { "on": "workspace.changed" },
+      { "on": "agent.status.changed" },
+      { "on": "workspace.created" },
+      { "on": "workspace.removed" }
+    ],
+    "hooks": [{ "event": "agent.tool.after" }],
+    "settings": [
+      {
+        "key": "screenshotsDir",
+        "title": "Screenshots folder",
+        "description": "Root of the convention folder: shots are read from <root>/<project or workspace name> and its direct subfolders. ~ is your home folder.",
+        "type": "string",
+        "default": "~/screenshots",
+        "placeholder": "~/screenshots"
+      },
+      {
+        "key": "summaryEnabled",
+        "title": "AI summary (Claude Haiku)",
+        "description": "Summarize the viewed session with `claude -p --model haiku`. Off: only rule-based facts are shown.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "summaryLanguage",
+        "title": "Summary language",
+        "description": "Write the summary in Korean, or in the language of the conversation.",
+        "type": "string",
+        "default": "ko",
+        "enum": ["ko", "follow"],
+        "enumLabels": ["Korean (한국어)", "Follow the conversation"]
+      },
+      {
+        "key": "summaryEveryPrompts",
+        "title": "Summarize every N prompts",
+        "description": "Run Haiku again once the session has this many new user prompts since the last summary.",
+        "type": "integer",
+        "default": 3,
+        "minimum": 1,
+        "maximum": 20
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "agent:read" },
+    { "kind": "history:read" },
+    { "kind": "storage:own" },
+    { "kind": "settings:own" }
+  ]
+}
