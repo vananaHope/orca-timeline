@@ -1,0 +1,15 @@
+{
+  "name": "orca-timeline",
+  "private": true,
+  "scripts": {
+    "typecheck": "node node_modules/typescript/bin/tsc -p .",
+    "test": "orca plugin test .",
+    "format": "node node_modules/prettier/bin/prettier.cjs --write src README.md GLOSSARY.md orca-plugin.json",
+    "check": "node node_modules/prettier/bin/prettier.cjs --check src README.md GLOSSARY.md orca-plugin.json && node node_modules/typescript/bin/tsc -p ."
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "prettier": "^3.10.1",
+    "typescript": "^5.9.3"
+  }
+}

@@ -1,0 +1,224 @@
+// Codex transcripts: ~/.codex/sessions/YYYY/MM/DD/rollout-<time>-<sessionId>.jsonl, titled by ~/.codex/session_index.jsonl
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { stripInjected } from '../extract.ts'
+import { belongsToWorkspace, pathApi, type LocalEnv } from '../paths.ts'
+import {
+  asRecord,
+  asString,
+  contentText,
+  jsonText,
+  parseJsonlText,
+  readFirstLine,
+  parseTranscriptFile,
+  toMs,
+  TurnBuilder,
+  type ParsedTranscript
+} from './builder.ts'
+import type { TranscriptFile } from './claude.ts'
+
+const ASK_TOOLS = /^(request_user_input|ask_user|ask_question)$/i
+
+/** User messages Codex adds itself: AGENTS.md, environment context, user instructions. */
+function isSyntheticUser(text: string): boolean {
+  return /^\s*(# AGENTS\.md instructions|<environment_context>|<user_instructions>|<INSTRUCTIONS>|<turn_aborted>)/.test(
+    text
+  )
+}
+
+function itemText(content: unknown): string {
+  return contentText(content, ['text', 'Text', 'input_text', 'output_text'])
+}
+
+type MessageSource = 'item' | 'event' | 'response'
+
+/** Codex copies of one message from different sources arrive within this window of each other. */
+const DUPLICATE_WINDOW_MS = 5 * 60 * 1000
+
+/**
+ * Codex writes each message up to three times: `item_completed` events (newer Codex),
+ * `user_message`/`agent_message` events (older Codex) and `response_item` messages (both), and a
+ * log can mix versions mid-session. Each message is kept once: a copy of the last kept message of
+ * the same role, from another source, close in time and with no message of the other role in
+ * between, is dropped; nothing is dropped file-wide.
+ */
+class MessageDeduper {
+  private readonly last = new Map<'user' | 'assistant', { text: string; source: MessageSource; at: number }>()
+
+  keep(role: 'user' | 'assistant', text: string, source: MessageSource, at: number): boolean {
+    const flat = text.replace(/\s+/g, ' ').trim()
+    const previous = this.last.get(role)
+    if (
+      previous &&
+      previous.text === flat &&
+      previous.source !== source &&
+      Math.abs(at - previous.at) <= DUPLICATE_WINDOW_MS
+    ) {
+      return false
+    }
+    this.last.set(role, { text: flat, source, at })
+    // Copies of a message come before the other side speaks: once it has, the same words are a new message.
+    this.last.delete(role === 'user' ? 'assistant' : 'user')
+    return true
+  }
+}
+
+/** Codex's shell tool names, folded into one so a turn lists `shell` once whichever source named it. */
+function toolName(name: string): string {
+  return /^(shell|exec_command|shell_command|local_shell|container\.exec)$/i.test(name) ? 'shell' : name
+}
+
+export function parseCodexEntries(
+  entries: readonly Record<string, unknown>[],
+  fallbackId: string,
+  title: string | null = null
+): ParsedTranscript {
+  const builder = new TurnBuilder('codex')
+  const messages = new MessageDeduper()
+  let sessionId = fallbackId
+  let cwd: string | null = null
+  const user = (text: string, source: MessageSource, at: number) => {
+    if (isSyntheticUser(text)) return
+    const clean = stripInjected(text)
+    if (!clean || isSyntheticUser(clean)) return
+    if (messages.keep('user', clean, source, at)) builder.user(clean, at)
+  }
+  const assistant = (text: string, source: MessageSource, at: number) => {
+    if (!text.trim()) return
+    if (messages.keep('assistant', text, source, at)) builder.assistantText(text, at)
+  }
+  for (const entry of entries) {
+    const type = asString(entry.type)
+    const payload = asRecord(entry.payload)
+    if (!payload) continue
+    const at = toMs(entry.timestamp) ?? toMs(payload.timestamp) ?? 0
+    if (type === 'session_meta') {
+      sessionId = asString(payload.id) ?? asString(payload.session_id) ?? sessionId
+      cwd ??= asString(payload.cwd)
+      continue
+    }
+    if (type === 'turn_context') {
+      cwd ??= asString(payload.cwd)
+      continue
+    }
+    const payloadType = asString(payload.type)
+    if (type === 'event_msg' && payloadType === 'item_completed') {
+      const item = asRecord(payload.item)
+      if (!item) continue
+      const itemType = asString(item.type)
+      if (itemType === 'UserMessage') user(itemText(item.content), 'item', at)
+      else if (itemType === 'AgentMessage') assistant(itemText(item.content), 'item', at)
+      else if (itemType === 'CommandExecution') {
+        builder.tool('shell', at)
+        builder.toolText(jsonText(item), at)
+      } else if (itemType === 'FileChange') {
+        builder.tool('apply_patch', at)
+        builder.toolText(jsonText(item), at)
+      } else if (itemType === 'Extension' || itemType === 'McpToolCall' || itemType === 'WebSearch') {
+        builder.tool(asString(item.kind) ?? itemType, at)
+        builder.toolText(jsonText(item), at)
+      }
+      continue
+    }
+    if (type === 'event_msg') {
+      if (payloadType === 'user_message') user(asString(payload.message) ?? '', 'event', at)
+      else if (payloadType === 'agent_message') assistant(asString(payload.message) ?? '', 'event', at)
+      continue
+    }
+    if (type !== 'response_item') continue
+    if (payloadType === 'message') {
+      const role = asString(payload.role)
+      const text = itemText(payload.content)
+      if (role === 'user') user(text, 'response', at)
+      else if (role === 'assistant') assistant(text, 'response', at)
+    } else if (payloadType === 'function_call' || payloadType === 'custom_tool_call') {
+      const name = asString(payload.name) ?? 'tool'
+      builder.tool(toolName(name), at, { asks: ASK_TOOLS.test(name) })
+      builder.toolText(jsonText(payload.arguments ?? payload.input), at)
+    } else if (payloadType === 'function_call_output' || payloadType === 'custom_tool_call_output') {
+      builder.toolText(jsonText(payload.output), at)
+    }
+  }
+  return builder.finish({ sessionId, cwd, title })
+}
+
+export function codexSessionIdFromName(fileName: string): string {
+  const m = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i.exec(fileName)
+  return m ? m[1]! : fileName.replace(/\.jsonl$/i, '')
+}
+
+export function parseCodexFile(file: string, title: string | null = null): ParsedTranscript {
+  const name = pathApi(process.platform).basename(file)
+  return parseTranscriptFile(file, (entries) => parseCodexEntries(entries, codexSessionIdFromName(name), title))
+}
+
+/** Thread names from `session_index.jsonl` (the last entry per id wins). */
+export function readCodexTitles(env: LocalEnv): Map<string, string> {
+  const file = pathApi(env.platform).join(env.home, '.codex', 'session_index.jsonl')
+  const titles = new Map<string, string>()
+  if (!existsSync(file)) return titles
+  for (const entry of parseJsonlText(readFileSync(file, 'utf8'))) {
+    const id = asString(entry.id)
+    const name = asString(entry.thread_name)
+    if (id && name) titles.set(id, name)
+  }
+  return titles
+}
+
+/** Every rollout file under ~/.codex/sessions, newest first by name (names start with their time). */
+export function listCodexFiles(env: LocalEnv, limit = 400): string[] {
+  const path = pathApi(env.platform)
+  const root = path.join(env.home, '.codex', 'sessions')
+  if (!existsSync(root)) return []
+  const out: string[] = []
+  const walk = (dir: string, depth: number) => {
+    let names: string[]
+    try {
+      names = readdirSync(dir).sort().reverse()
+    } catch {
+      return
+    }
+    for (const name of names) {
+      if (out.length >= limit) return
+      const full = path.join(dir, name)
+      if (name.endsWith('.jsonl')) out.push(full)
+      else if (depth < 4 && !name.includes('.')) walk(full, depth + 1)
+    }
+  }
+  walk(root, 0)
+  return out
+}
+
+const cwdCache = new Map<string, string | null>()
+
+/** The cwd a rollout recorded in its `session_meta` line; cached, a rollout's cwd never changes. */
+export function codexFileCwd(file: string): string | null {
+  if (cwdCache.has(file)) return cwdCache.get(file)!
+  let cwd: string | null = null
+  try {
+    const first = parseJsonlText(readFirstLine(file))[0]
+    const payload = asRecord(first?.payload)
+    cwd = asString(payload?.cwd)
+  } catch {
+    cwd = null
+  }
+  cwdCache.set(file, cwd)
+  return cwd
+}
+
+/** Codex rollouts whose `session_meta` cwd is the workspace, newest first. */
+export function findCodexTranscripts(env: LocalEnv, workspacePath: string, limit = 40): TranscriptFile[] {
+  const out: TranscriptFile[] = []
+  for (const file of listCodexFiles(env)) {
+    const cwd = codexFileCwd(file)
+    if (!cwd || !belongsToWorkspace(cwd, workspacePath, env.platform)) continue
+    let mtime = 0
+    try {
+      mtime = statSync(file).mtimeMs
+    } catch {
+      continue
+    }
+    out.push({ agent: 'codex', sessionId: codexSessionIdFromName(pathApi(env.platform).basename(file)), file, mtime })
+    if (out.length >= limit) break
+  }
+  return out.sort((a, b) => b.mtime - a.mtime)
+}
