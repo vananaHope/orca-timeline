@@ -7,15 +7,13 @@ import type {
   Deliverables,
   FileDeliverable,
   InfoCard,
-  LinkRef,
   SessionInfo,
   Shot,
   TimelineData,
   Turn,
   WorkspaceRef
 } from '../protocol'
-import { isSensitiveUrl } from '../redact'
-import { copyText, h, icon, openExternal } from '../ui/dom'
+import { copyText, h, icon } from '../ui/dom'
 import { ago, clock, duration, stamp } from '../ui/format'
 import { fillThumb, loadImage } from '../ui/images'
 import { createSlider, type Slider } from '../ui/slider'
@@ -32,6 +30,8 @@ import {
   type PanelView
 } from './refresh'
 import { ClampRefresh, watchClamps } from './clamp'
+import { previewText } from './markdown'
+import { richText } from './rich'
 import { ANCHOR_ATTR, captureAnchor, isSelecting, restoreAnchor, type ScrollAnchor } from './scroll'
 import {
   agentName,
@@ -47,18 +47,19 @@ import {
 } from './timeline'
 import {
   agentStrip,
-  cardMarkdown,
+  deliverableCount,
+  deliverableFilters,
   optionLabel,
   progressLabel,
   progressSegments,
   screenshotRule,
   settledDraft,
   SheetStack,
-  statsLine
+  statsLine,
+  type DeliverableFilter
 } from './view'
 
 type Tab = 'timeline' | 'deliverables'
-type DeliverableFilter = 'all' | 'shots' | 'files' | 'commits' | 'links'
 type Sheet =
   | { kind: 'turn'; turn: Turn }
   | { kind: 'attention'; which: AttentionItem['kind'] }
@@ -87,7 +88,6 @@ type State = {
   zoom: number
   filter: TimelineFilter
   deliverableFilter: DeliverableFilter
-  linksOpen: boolean
   expanded: Set<string>
   openTurns: Set<string>
   before: Shot | null
@@ -118,7 +118,6 @@ const state: State = {
   zoom: 1,
   filter: 'all',
   deliverableFilter: 'all',
-  linksOpen: false,
   expanded: new Set(),
   openTurns: new Set(),
   before: null,
@@ -205,7 +204,6 @@ function resetSession() {
   state.timeline = null
   state.card = null
   state.deliverables = null
-  state.linksOpen = false
   if (sheets.some(sessionSheet)) {
     sheets.drop(sessionSheet)
     restoreAt = null
@@ -619,13 +617,8 @@ function stripRow() {
 }
 
 function deliverableTotal(): number {
-  if (!state.selectedKey) return state.shotsTotal
   const d = state.deliverables?.key === state.selectedKey ? state.deliverables.value : null
-  if (!d) {
-    const stats = state.timeline?.stats
-    return stats ? stats.fileCount + stats.commitCount + state.shotsTotal + (state.card?.links.length ?? 0) : 0
-  }
-  return d.files.length + d.commits.length + d.links.length + state.shotsTotal
+  return deliverableCount(d, state.timeline?.stats, state.shotsTotal, Boolean(state.selectedKey))
 }
 
 function tabsRow() {
@@ -754,20 +747,7 @@ function infoCard() {
     },
     icon('refresh')
   )
-  const copyButton = h(
-    'button',
-    {
-      class: 'btn small',
-      title: 'Copy the summary, counts, checklist and links as Markdown',
-      on: { click: () => void copy(cardMarkdown(card, stats, progress), 'the card as Markdown') }
-    },
-    icon('copy', 12),
-    'Copy'
-  )
   const goal = card.goal ?? card.title
-  const now = Date.now()
-  // The worker leaves secret links out; one that slips through is not drawn either.
-  const links = card.links.filter((link) => !isSensitiveUrl(link.url))
   return h(
     'section',
     { class: 'card', 'aria-label': 'Info card' },
@@ -811,42 +791,8 @@ function infoCard() {
           progressBar(progress)
         )
       : null,
-    links.length
-      ? h(
-          'div',
-          { class: 'links', [ANCHOR_ATTR]: 'card:links' },
-          h(
-            'button',
-            {
-              type: 'button',
-              class: 'links-toggle',
-              'aria-expanded': String(state.linksOpen),
-              [FOCUS_ATTR]: 'card:links',
-              on: {
-                click: () => {
-                  state.linksOpen = !state.linksOpen
-                  redrawAt('card:links')
-                }
-              }
-            },
-            icon('link', 12),
-            `Links (${links.length})`,
-            h('span', { class: `caret ${state.linksOpen ? 'open' : ''}` }, '▸')
-          ),
-          state.linksOpen
-            ? links.map((link) =>
-                h(
-                  'button',
-                  { class: 'link', title: link.url, on: { click: () => void openExternal(link.url) } },
-                  h('span', { class: 't' }, link.label),
-                  h('time', null, stamp(link.timestamp, now))
-                )
-              )
-            : null
-        )
-      : null,
     card.notice ? h('div', { class: 'notice' }, card.notice) : null,
-    h('div', { class: 'card-actions' }, refresh, copyButton)
+    h('div', { class: 'card-actions' }, refresh)
   )
 }
 
@@ -884,37 +830,13 @@ function baseName(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).pop() ?? path
 }
 
-/** A short line under a turn: who, the first tools, how many files it wrote. */
-function turnMeta(t: Turn, open: boolean, setOpen: (next: boolean) => void, key: string) {
-  const who = t.role === 'user' ? 'You' : agentName(t.agent)
-  const parts: (Node | string | null)[] = [h('span', { class: 'who' }, who)]
-  if (state.zoom > 0 && t.tools.length && !open) {
-    const shown = t.tools.slice(0, 2)
-    parts.push(h('span', { class: 'sep' }, '·'), h('span', { class: 'tl-tools' }, shown.join(', ')))
-    const hidden = t.tools.length - shown.length
-    if (hidden > 0) {
-      parts.push(
-        h(
-          'button',
-          {
-            type: 'button',
-            class: 'more-tools',
-            title: 'Show every tool',
-            on: { click: () => setOpen(true) }
-          },
-          `+${hidden}`
-        )
-      )
-    }
-  }
-  if (t.files?.length) {
-    parts.push(h('span', { class: 'sep' }, '·'), `${t.files.length} file${t.files.length > 1 ? 's' : ''}`)
-  }
-  if (t.state) parts.push(h('span', { class: 'flag' }, t.state))
+/** A turn's header line: who wrote it and its state, with the controls that open it at the right. */
+function turnHead(t: Turn, open: boolean, setOpen: (next: boolean) => void, key: string) {
   return h(
     'div',
-    { class: 'meta' },
-    parts,
+    { class: 'turn-head' },
+    h('span', { class: 'who' }, t.role === 'user' ? 'You' : agentName(t.agent)),
+    t.state ? h('span', { class: 'flag' }, t.state) : null,
     h(
       'button',
       {
@@ -939,6 +861,35 @@ function turnMeta(t: Turn, open: boolean, setOpen: (next: boolean) => void, key:
       icon('expand', 11)
     )
   )
+}
+
+/** The line under a folded turn: its first tools and how many files it wrote; none when it has neither. */
+function turnMeta(t: Turn, open: boolean, setOpen: (next: boolean) => void) {
+  const parts: (Node | string)[] = []
+  if (state.zoom > 0 && t.tools.length && !open) {
+    const shown = t.tools.slice(0, 2)
+    parts.push(h('span', { class: 'tl-tools' }, shown.join(', ')))
+    const hidden = t.tools.length - shown.length
+    if (hidden > 0) {
+      parts.push(
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'more-tools',
+            title: 'Show every tool',
+            on: { click: () => setOpen(true) }
+          },
+          `+${hidden}`
+        )
+      )
+    }
+  }
+  if (t.files?.length) {
+    if (parts.length) parts.push(h('span', { class: 'sep' }, '·'))
+    parts.push(`${t.files.length} file${t.files.length > 1 ? 's' : ''}`)
+  }
+  return parts.length ? h('div', { class: 'meta turn-meta' }, parts) : null
 }
 
 function timelineItem(item: TimelineItem) {
@@ -1069,7 +1020,7 @@ function turnRow(t: Turn) {
         }
       }
     },
-    t.text || placeholder
+    t.text ? (open ? richText(t.text) : previewOf(t.text)) : placeholder
   )
   const tools =
     open && t.tools.length
@@ -1087,8 +1038,20 @@ function turnRow(t: Turn) {
     },
     h('time', { class: 't' }, clock(t.at)),
     h('span', { class: 'dot' }),
-    h('div', { class: 'c' }, text, turnMeta(t, open, setOpen, key), tools)
+    h('div', { class: 'c' }, turnHead(t, open, setOpen, key), text, turnMeta(t, open, setOpen), tools)
   )
+}
+
+/** A turn's folded preview, kept per text: a redraw does not parse every turn again. */
+const previews = new Map<string, string>()
+function previewOf(text: string): string {
+  let shown = previews.get(text)
+  if (shown === undefined) {
+    if (previews.size >= 500) previews.clear()
+    shown = previewText(text)
+    previews.set(text, shown)
+  }
+  return shown
 }
 
 /** The text is cut by its line clamp: there is more to read. */
@@ -1408,21 +1371,6 @@ function commitItem(commit: CommitRef, now: number) {
   )
 }
 
-function linkItem(link: LinkRef, now: number) {
-  return h(
-    'div',
-    { class: 'drow' },
-    h(
-      'button',
-      { class: 'dmain', title: link.url, on: { click: () => void openExternal(link.url) } },
-      icon('link', 13),
-      h('span', { class: 'dname' }, link.label),
-      h('span', { class: 'dmeta' }, stamp(link.timestamp, now))
-    ),
-    copyButton(link.url, 'the link')
-  )
-}
-
 /** A Deliverables section; `empty` null shows `content` even with nothing in it (it says so itself). */
 function section(title: string, n: number, content: Node | Node[] | null, empty: string | null) {
   return h(
@@ -1446,17 +1394,7 @@ function deliverablesView() {
       : null
   const d = loaded ?? NO_DELIVERABLES
   const now = Date.now()
-  const filters: { id: DeliverableFilter; label: string; n: number }[] = [
-    { id: 'all', label: 'All', n: 0 },
-    { id: 'shots', label: 'Shots', n: state.shotsTotal },
-    { id: 'files', label: 'Files', n: d.files.length },
-    { id: 'commits', label: 'Commits', n: d.commits.length },
-    { id: 'links', label: 'Links', n: d.links.length }
-  ].filter((x) => !noSession || x.id === 'all' || x.id === 'shots') as {
-    id: DeliverableFilter
-    label: string
-    n: number
-  }[]
+  const filters = deliverableFilters(d, state.shotsTotal, !noSession)
   const f = noSession && state.deliverableFilter !== 'shots' ? 'all' : state.deliverableFilter
   const files = [...d.files].sort((a, b) => Number(b.markdown) - Number(a.markdown) || b.at - a.at)
   return h(
@@ -1484,13 +1422,9 @@ function deliverablesView() {
         )
       )
     ),
-    !loaded ? h('p', { class: 'hint' }, 'Loading files, commits and links…') : null,
+    !loaded ? h('p', { class: 'hint' }, 'Loading files and commits…') : null,
     noSession
-      ? h(
-          'p',
-          { class: 'hint' },
-          'No agent session here yet: the files, commits and links of one show up once it runs.'
-        )
+      ? h('p', { class: 'hint' }, 'No agent session here yet: the files and commits of one show up once it runs.')
       : null,
     f === 'all' || f === 'shots' ? section('Shots', state.shotsTotal, shotsSection(), null) : null,
     noSession
@@ -1519,20 +1453,6 @@ function deliverablesView() {
               d.commits.map((x) => commitItem(x, now))
             ),
             d.git ? 'No commits while this session ran.' : 'This workspace is not a Git checkout.'
-          )
-        : null,
-    noSession
-      ? null
-      : f === 'all' || f === 'links'
-        ? section(
-            'Links',
-            d.links.length,
-            h(
-              'div',
-              { class: 'dlist' },
-              d.links.map((x) => linkItem(x, now))
-            ),
-            'No links shared in this session.'
           )
         : null
   )
@@ -1675,7 +1595,9 @@ function turnSheet(t: Turn) {
       stamp(t.at, Date.now()),
       t.state ? h('span', { class: 'flag' }, t.state) : null
     ),
-    h('div', { class: 'full-text' }, t.text || '(no text: tools only)'),
+    t.text
+      ? h('div', { class: 'full-text' }, richText(t.text))
+      : h('div', { class: 'full-text muted' }, '(no text: tools only)'),
     h(
       'div',
       { class: 'actions' },
