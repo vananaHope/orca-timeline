@@ -1,6 +1,14 @@
 // What the panel shows of bots, computed apart from the DOM: mail and milestone lines, the answer
 // text a quick reply copies, the pull request links it may open. Pure: unit-tested in Node.
-import type { BotDecision, BotsOverview, MailRef, Milestone, QuestionOption, WorkerSource } from '../protocol'
+import type {
+  BotDecision,
+  BotsOverview,
+  MailRef,
+  Milestone,
+  PanelMode,
+  QuestionOption,
+  WorkerSource
+} from '../protocol'
 
 /** The icon of a piece of agent mail by its kind. */
 export function mailIcon(kind: string): string {
@@ -11,7 +19,7 @@ export function mailIcon(kind: string): string {
   return '✉'
 }
 
-/** One line for a mail turn: `✓ QA, PR 담당 · PR #5 병합`. */
+/** One line for a mail turn: `↪ Reviewer Bot · PR #7 merged`. */
 export function mailLine(mail: MailRef): string {
   return `${mailIcon(mail.kind)} ${mail.from}${mail.subject ? ` · ${mail.subject}` : ` · ${mail.kind}`}`
 }
@@ -55,4 +63,23 @@ export function botsLine(overview: BotsOverview | null): string | null {
     `${working} worker${working === 1 ? '' : 's'}`
   ].filter(Boolean)
   return parts.join(' · ')
+}
+
+/** What the panel shows, as far as a switch goes: the workspace, its mode, the session picked. */
+export type ShownPlace = { workspace: string | null; mode: PanelMode; key: string | null }
+
+/**
+ * What a new listing or pick makes the panel drop at once, before anything new arrives: another
+ * workspace or session drops the old timeline and its sheets; any switch drops the old shots (a
+ * failing request for the new ones never leaves the old thumbnails on show); a switch between bot
+ * and coding mode closes the bot question sheets too.
+ */
+export function switchEffects(
+  before: ShownPlace,
+  after: ShownPlace
+): { resetSession: boolean; forgetShots: boolean; closeQuestions: boolean } {
+  const workspace = before.workspace !== after.workspace
+  const session = before.key !== after.key
+  const mode = before.mode !== after.mode
+  return { resetSession: workspace || session, forgetShots: workspace || session || mode, closeQuestions: mode }
 }

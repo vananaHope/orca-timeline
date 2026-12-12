@@ -46,7 +46,7 @@ export function parseClaudeEntries(entries: readonly Record<string, unknown>[], 
     if (type === 'user') {
       if (typeof content === 'string') {
         const text = stripInjected(content)
-        if (!isSyntheticPrompt(text)) builder.user(text, at)
+        if (!isSyntheticPrompt(text)) builder.user(text, at, content)
         continue
       }
       if (!Array.isArray(content)) continue
@@ -68,7 +68,7 @@ export function parseClaudeEntries(entries: readonly Record<string, unknown>[], 
         } else if (record.type === 'text') texts.push(asString(record.text) ?? '')
       }
       const text = stripInjected(texts.join('\n'))
-      if (text && !isSyntheticPrompt(text)) builder.user(text, at)
+      if (text && !isSyntheticPrompt(text)) builder.user(text, at, texts.join('\n'))
       if (entry.toolUseResult !== undefined) builder.toolText(jsonText(entry.toolUseResult), at)
       continue
     }

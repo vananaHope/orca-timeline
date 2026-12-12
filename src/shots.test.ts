@@ -15,6 +15,7 @@ import {
 import { parseCompareText, snapshotName } from './compare-editor/descriptor.ts'
 import type { Shot } from './protocol.ts'
 import {
+  approveShots,
   CHUNK_BYTES,
   collectDetectedShots,
   collectFolderShots,
@@ -23,6 +24,7 @@ import {
   inferFromFileName,
   MAX_SIDECAR_BYTES,
   mergeShots,
+  probeApprover,
   readImageChunk,
   readShotMeta,
   readSidecar,
@@ -725,4 +727,27 @@ test('compare editor: only token files of the current schema; anything else in t
     })
   )
   assert.deepEqual(parsed, { kind: 'session-timeline.compare', version: 3, token: 'A'.repeat(32) })
+})
+
+test('approval: shots collected to be filtered get no id; only the ones kept are approved, for one workspace', () => {
+  const box = sandbox()
+  try {
+    const dir = join(box.root, 'shots', 'app')
+    write(join(dir, 'kept.png'), png())
+    write(join(dir, 'dropped.png'), png())
+    const registry = new ShotRegistry()
+    const collected = collectFolderShots([dir], probeApprover())
+    assert.equal(collected.length, 2)
+    assert.equal(registry.size, 0, 'collecting approves nothing')
+    assert.ok(collected.every((s) => s.id.startsWith('unapproved:') && !registry.has(s.id)))
+    const kept = approveShots(
+      collected.filter((s) => s.fileName === 'kept.png'),
+      registry.scope('bot-home')
+    )
+    assert.equal(registry.size, 1, 'only the kept shot has an id')
+    assert.ok(registry.allowedIn(kept[0]!.id, ['bot-home']))
+    assert.ok(!registry.allowedIn(kept[0]!.id, ['another-workspace']))
+  } finally {
+    box.dispose()
+  }
 })

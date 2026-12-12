@@ -191,7 +191,7 @@ test('worker: compare tabs open by token; the file names no image; compare files
     await worker.request('sessions.list')
     const { shots } = await worker.request('shots.list', { key: 'claude:s1' })
     const [a, b] = shots
-    const first = await worker.request('compare.open', { before: a!.id, after: b!.id })
+    const first = await worker.request('compare.open', { key: 'claude:s1', before: a!.id, after: b!.id })
     assert.equal(first.opened, true)
     assert.ok(existsSync(first.path))
     assert.deepEqual(host.callsOf('editor.open').at(-1), { workspaceId: 'wl-1', path: first.relativePath })
@@ -202,11 +202,15 @@ test('worker: compare tabs open by token; the file names no image; compare files
     assert.deepEqual([resolved.mode, resolved.before.shotId, resolved.after?.shotId], ['compare', a!.id, b!.id])
     await assert.rejects(worker.request('compare.resolve', { token: 'A'.repeat(32) }), /expired/)
     await assert.rejects(
-      worker.request('compare.open', { before: Buffer.from(join(ws, 'x.png')).toString('base64url'), after: b!.id }),
+      worker.request('compare.open', {
+        key: 'claude:s1',
+        before: Buffer.from(join(ws, 'x.png')).toString('base64url'),
+        after: b!.id
+      }),
       /Pick two listed shots/
     )
 
-    const second = await worker.request('compare.open', { before: b!.id, after: a!.id })
+    const second = await worker.request('compare.open', { key: 'claude:s1', before: b!.id, after: a!.id })
     assert.equal(existsSync(first.path), true, 'a recent compare file stays: its tab may still be opening it')
     assert.ok(existsSync(second.path))
     // A file the person made in the compare folder is never touched.
@@ -228,7 +232,7 @@ test('worker: shots are read only in their workspace; the compare editor only wi
     await worker.request('sessions.list')
     const { shots } = await worker.request('shots.list', { key: 'claude:s1' })
     const [a, b] = shots
-    const opened = await worker.request('compare.open', { before: a!.id, after: b!.id })
+    const opened = await worker.request('compare.open', { key: 'claude:s1', before: a!.id, after: b!.id })
     const token = (JSON.parse(readFileSync(opened.path, 'utf8')) as { token: string }).token
     const editor = { panel: 'shot-compare' }
     assert.equal((await worker.request('shot.readImageChunk', { shotId: a!.id, offset: 0 })).done, true)
@@ -254,7 +258,7 @@ test('worker: shots are read only in their workspace; the compare editor only wi
       /not part of the focused workspace/
     )
     await assert.rejects(
-      worker.request('compare.open', { before: a!.id, after: b!.id }),
+      worker.request('compare.open', { key: 'claude:s1', before: a!.id, after: b!.id }),
       /listed shots of this workspace/
     )
     assert.equal(
@@ -280,7 +284,7 @@ test('worker: one shot opens large in a tab by token; only that shot is read, on
     await worker.request('sessions.list')
     const { shots } = await worker.request('shots.list', { key: 'claude:s1' })
     const [a, b] = shots
-    const opened = await worker.request('compare.open', { before: a!.id })
+    const opened = await worker.request('compare.open', { key: 'claude:s1', before: a!.id })
     assert.equal(opened.opened, true)
     assert.deepEqual(host.callsOf('editor.open').at(-1), { workspaceId: 'wl-1', path: opened.relativePath })
     assert.ok(opened.relativePath.startsWith('.session-timeline/') && opened.relativePath.endsWith('.shotcompare.json'))
@@ -292,7 +296,7 @@ test('worker: one shot opens large in a tab by token; only that shot is read, on
     assert.equal(resolved.before.shotId, a!.id)
     assert.equal(resolved.after, null)
     assert.equal(
-      (await worker.request('compare.open', { before: a!.id, after: null })).opened,
+      (await worker.request('compare.open', { key: 'claude:s1', before: a!.id, after: null })).opened,
       true,
       'null after: single'
     )
@@ -307,10 +311,16 @@ test('worker: one shot opens large in a tab by token; only that shot is read, on
       /not part of the focused workspace or this comparison/
     )
     await assert.rejects(
-      worker.request('compare.open', { before: Buffer.from(join(ws, 'x.png')).toString('base64url') }),
+      worker.request('compare.open', {
+        key: 'claude:s1',
+        before: Buffer.from(join(ws, 'x.png')).toString('base64url')
+      }),
       /Pick a listed shot/
     )
-    await assert.rejects(worker.request('compare.open', { before: 42 as never }), /Pick a listed shot/)
+    await assert.rejects(
+      worker.request('compare.open', { key: 'claude:s1', before: 42 as never }),
+      /Pick a listed shot/
+    )
 
     // Focus moves to another workspace: its panel cannot open this one's shot, the open tab keeps working.
     const other = join(box.root, 'other')
@@ -318,7 +328,10 @@ test('worker: one shot opens large in a tab by token; only that shot is read, on
     await new Promise((resolve) => setTimeout(resolve, 1100))
     focusOther(host, ws, other)
     await worker.emit('workspace.changed', { context: null })
-    await assert.rejects(worker.request('compare.open', { before: a!.id }), /listed shot of this workspace/)
+    await assert.rejects(
+      worker.request('compare.open', { key: 'claude:s1', before: a!.id }),
+      /listed shot of this workspace/
+    )
     assert.equal(
       (await worker.request('shot.readImageChunk', { shotId: a!.id, offset: 0, compareToken: token }, editor)).done,
       true
@@ -349,7 +362,7 @@ test('worker: a compare file whose record in storage fails is removed at once', 
   try {
     await worker.request('sessions.list')
     const { shots } = await worker.request('shots.list', { key: 'claude:s1' })
-    await assert.rejects(worker.request('compare.open', { before: shots[0]!.id }), /storage is full/)
+    await assert.rejects(worker.request('compare.open', { key: 'claude:s1', before: shots[0]!.id }), /storage is full/)
     const folder = join(ws, '.session-timeline')
     const left = existsSync(folder) ? readdirSync(folder).filter((name) => name.endsWith('.shotcompare.json')) : []
     assert.deepEqual(left, [], 'no compare file is left behind')
@@ -375,7 +388,7 @@ test('worker: an editor comparison of another shot is refused', async () => {
     await worker.request('sessions.list')
     const { shots } = await worker.request('shots.list', { key: 'claude:s1' })
     const [a, b] = shots
-    const one = await worker.request('compare.open', { before: a!.id, after: a!.id })
+    const one = await worker.request('compare.open', { key: 'claude:s1', before: a!.id, after: a!.id })
     const token = (JSON.parse(readFileSync(one.path, 'utf8')) as { token: string }).token
     await assert.rejects(
       worker.request('shot.readImageChunk', { shotId: b!.id, offset: 0, compareToken: token }),
@@ -400,14 +413,14 @@ test('worker: comparisons opened at the same time keep the owned-file list whole
         .map((name) => join(ws, '.session-timeline', name))
     const stored = () => (host.data().storage.compareFiles as { path: string }[]).map((f) => f.path)
     const results = await Promise.all(
-      Array.from({ length: 4 }, () => worker.request('compare.open', { before: a!.id, after: b!.id }))
+      Array.from({ length: 4 }, () => worker.request('compare.open', { key: 'claude:s1', before: a!.id, after: b!.id }))
     )
     assert.deepEqual([...stored()].sort(), [...onDisk()].sort(), 'every file on disk is recorded as owned')
     // No open removed the file of another that ran at the same time: its editor may not have read it yet.
     for (const result of results) assert.equal(existsSync(result.path), true, result.path)
     const later: string[] = []
     for (let i = 0; i < 3; i += 1)
-      later.push((await worker.request('compare.open', { before: b!.id, after: a!.id })).path)
+      later.push((await worker.request('compare.open', { key: 'claude:s1', before: b!.id, after: a!.id })).path)
     const all = [...results.map((r) => r.path), ...later]
     assert.equal(onDisk().length, KEEP_COMPARE_FILES, 'only the newest few stay')
     assert.deepEqual(
@@ -441,7 +454,7 @@ test('worker: a comparison still waiting when the worker stops leaves no file', 
       await held
       return { workspaceId: 'ctx-1', branch: 'main', displayName: 'app', terminals: [] }
     })
-    const opening = worker.request('compare.open', { before: a!.id, after: b!.id }).then(
+    const opening = worker.request('compare.open', { key: 'claude:s1', before: a!.id, after: b!.id }).then(
       () => 'opened',
       () => 'refused'
     )

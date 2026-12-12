@@ -89,6 +89,29 @@ export type ApprovedImage = { id: string; size: number; mtimeMs: number }
 export type ShotApprover = { approve(file: string): ApprovedImage | null }
 
 /**
+ * Checks images without approving any: shots collected with it carry no id a frame could use
+ * (`unapproved:`) until `approveShots` approves the ones a filter kept.
+ */
+export function probeApprover(platform: NodeJS.Platform = process.platform): ShotApprover {
+  return {
+    approve: (file) => {
+      const checked = inspectImage(file, platform)
+      return checked ? { id: `unapproved:${checked.identity}`, size: checked.size, mtimeMs: checked.mtimeMs } : null
+    }
+  }
+}
+
+/** The shots kept after filtering, approved now with `approver` (a file changed meanwhile is left out). */
+export function approveShots(shots: readonly Shot[], approver: ShotApprover): Shot[] {
+  const out: Shot[] = []
+  for (const shot of shots) {
+    const approved = approver.approve(shot.path)
+    if (approved) out.push({ ...shot, id: approved.id, size: approved.size })
+  }
+  return out
+}
+
+/**
  * The images the worker found, by the random ids it gave them. Frames can read only these.
  *
  * Above `limit` entries the oldest are dropped, but never ones of a listing still being built or

@@ -3,6 +3,8 @@ import {
   ORCA_MAX_OUTPUT_BYTES,
   ORCA_TIMEOUT_MS,
   orcaExecOptions,
+  fullyAbsolute,
+  runOutput,
   OrcaReader,
   orcaEnv,
   parseEnvelope,
@@ -167,4 +169,65 @@ test('orca cli: runs without a shell or window, killed within 10 seconds, its ou
   assert.equal(options.maxBuffer, ORCA_MAX_OUTPUT_BYTES)
   assert.ok(ORCA_MAX_OUTPUT_BYTES <= 4 * 1024 * 1024)
   assert.equal(options.env.ORCA_PAIRING_CODE, undefined)
+})
+
+test('orca cli: on Windows only a drive or UNC path is absolute; a rooted path is not', () => {
+  for (const ok of ['C:\\Programs\\orca\\orca.exe', 'd:/tools/orca.exe', '\\\\server\\share\\orca.exe']) {
+    assert.equal(fullyAbsolute(ok, 'win32'), true, ok)
+  }
+  for (const bad of [
+    '\\tools\\orca.exe',
+    '/tools/orca.exe',
+    'C:orca.exe',
+    'orca.exe',
+    '\\\\?\\C:\\x.exe',
+    '\\\\.\\pipe\\x'
+  ]) {
+    assert.equal(fullyAbsolute(bad, 'win32'), false, bad)
+  }
+  assert.equal(fullyAbsolute('/usr/bin/orca', 'linux'), true)
+  const isFile = (p: string) => p.toLowerCase().endsWith('orca.exe')
+  assert.throws(
+    () =>
+      resolveOrca({
+        platform: 'win32',
+        env: { SESSION_TIMELINE_ORCA: '\\tools\\orca.exe', Path: '\\tools' },
+        home: 'C:\\Users\\me',
+        isFile: () => false
+      }),
+    /not found/
+  )
+  assert.equal(
+    resolveOrca({
+      platform: 'win32',
+      env: { Path: '\\rooted;C:\\tools' },
+      home: 'C:\\Users\\me',
+      isFile: (p) => isFile(p) && p.startsWith('C:\\tools')
+    }),
+    'C:\\tools\\orca.exe',
+    'a rooted PATH entry is skipped'
+  )
+  assert.throws(
+    () => resolveOrca({ platform: 'win32', env: { SESSION_TIMELINE_ORCA: '\\tools\\orca.exe' }, home: '', isFile }),
+    /not found/
+  )
+})
+
+test('orca cli: only a run that exited with 0 is read, even when a failed one printed an ok envelope', () => {
+  assert.equal(runOutput(null, '{"ok":true,"result":{}}', ''), '{"ok":true,"result":{}}')
+  const failed = Object.assign(new Error('Command failed'), { code: 1 })
+  assert.throws(() => runOutput(failed, cliEnvelope({ bots: [] }), ''), /orca failed/)
+  assert.throws(
+    () => runOutput(failed, JSON.stringify({ ok: false, error: { code: 'x', message: 'No bot named Q' } }), ''),
+    /No bot named Q/
+  )
+  assert.throws(() => runOutput(failed, '', 'boom\nmore'), /boom/)
+  assert.throws(() => runOutput(Object.assign(new Error('t'), { killed: true }), '{"ok":true}', ''), /timed out/)
+})
+
+test('orca cli: the output cap counts UTF-8 bytes, not characters', () => {
+  const korean = '가'.repeat(Math.floor(ORCA_MAX_OUTPUT_BYTES / 3) + 10)
+  const text = JSON.stringify({ ok: true, result: { s: korean } })
+  assert.ok(text.length < ORCA_MAX_OUTPUT_BYTES, 'fewer characters than the cap')
+  assert.throws(() => parseEnvelope(text), /too much/)
 })

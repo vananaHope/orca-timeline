@@ -3,6 +3,7 @@
 import {
   botQuestion,
   chatWorkers,
+  nextCursor,
   parseBotList,
   parseChats,
   parseItems,
@@ -11,11 +12,13 @@ import {
   readBotJson,
   sameTerminal,
   type BotHome,
+  type CliBot,
   type CliChat,
   type CliItem,
   type CliWork,
   type WorkerPlace
 } from './bots.ts'
+import { CommandError } from './exec.ts'
 import type { OrcaReader } from './orca-cli.ts'
 import { isBotPath, normalizePath, pathApi } from './paths.ts'
 import type { BotQuestion, BotsOverview, BotStatusRow, BotWorkerRow, WorkerSource } from './protocol.ts'
@@ -24,6 +27,9 @@ import type { WorkspaceListRow } from './sessions.ts'
 /** Bots read at once for the overview: each costs two `orca` runs. */
 const OVERVIEW_CONCURRENCY = 3
 const MAX_BOTS = 24
+/** Needs you items read per bot: pages of 100, so an old question is never hidden behind newer items. */
+const NEEDS_YOU_PAGE = 100
+const MAX_NEEDS_YOU_PAGES = 5
 /** The overview is read again after this long; the status bar polls every minute. */
 export const OVERVIEW_TTL_MS = 30_000
 
@@ -92,24 +98,64 @@ export class BotCenter {
     this.deps = deps
   }
 
-  async chats(home: BotHome): Promise<CliChat[]> {
-    return parseChats(await this.deps.cli.read(['bot', 'chats'], { '--bot': botSelector(home) }))
+  /**
+   * The bot a home is, as this computer's `orca bot list` names it: by its id, else (no id in its
+   * `bot.json`) by its name. A bot that list leaves out (another computer's or a paired server's)
+   * is refused, so nothing of it is read.
+   */
+  async localBot(home: Pick<BotHome, 'id' | 'name'>, fresh = false): Promise<CliBot> {
+    const bots = parseBotList(await this.deps.cli.read(['bot', 'list'], {}, fresh))
+    const found = home.id ? bots.find((b) => b.id === home.id) : bots.find((b) => b.name === home.name)
+    if (!found) throw new CommandError(`${home.name} is not a bot of this computer`, 'not_permitted')
+    return found
+  }
+
+  async chats(home: BotHome, fresh = false): Promise<CliChat[]> {
+    await this.localBot(home, fresh)
+    return parseChats(await this.deps.cli.read(['bot', 'chats'], { '--bot': botSelector(home) }, fresh))
   }
 
   /** The items of one chat, open and closed (newest 50). */
-  async chatItems(home: BotHome, chatId: string): Promise<CliItem[]> {
+  async chatItems(home: BotHome, chatId: string, fresh = false): Promise<CliItem[]> {
     return parseItems(
-      await this.deps.cli.read(['bot', 'item', 'list'], {
-        '--bot': botSelector(home),
-        '--chat': chatId,
-        '--all': true,
-        '--limit': '50'
-      })
+      await this.deps.cli.read(
+        ['bot', 'item', 'list'],
+        {
+          '--bot': botSelector(home),
+          '--chat': chatId,
+          '--all': true,
+          '--limit': '50'
+        },
+        fresh
+      )
     )
   }
 
-  async work(home: Pick<BotHome, 'id' | 'name'>): Promise<CliWork[]> {
-    return parseWork(await this.deps.cli.read(['bot', 'work', 'list'], { '--bot': botSelector(home) }))
+  async work(home: Pick<BotHome, 'id' | 'name'>, fresh = false): Promise<CliWork[]> {
+    return parseWork(await this.deps.cli.read(['bot', 'work', 'list'], { '--bot': botSelector(home) }, fresh))
+  }
+
+  /** Every Needs you item of a bot, page after page (`--cursor`), up to `MAX_NEEDS_YOU_PAGES` pages. */
+  async needsYou(home: Pick<BotHome, 'id' | 'name'>, fresh = false): Promise<CliItem[]> {
+    const out: CliItem[] = []
+    let cursor: string | null = null
+    for (let page = 0; page < MAX_NEEDS_YOU_PAGES; page++) {
+      const result = await this.deps.cli.read(
+        ['bot', 'item', 'list'],
+        {
+          '--bot': botSelector(home),
+          '--status': 'needs_you',
+          '--limit': String(NEEDS_YOU_PAGE),
+          ...(cursor ? { '--cursor': cursor } : {})
+        },
+        fresh
+      )
+      out.push(...parseItems(result).filter((i) => i.status === 'needs_you'))
+      const next = nextCursor(result)
+      if (!next || next === cursor) break
+      cursor = next
+    }
+    return out.filter((item, i, all) => all.findIndex((o) => o.number === item.number) === i)
   }
 
   /**
@@ -118,11 +164,13 @@ export class BotCenter {
    */
   async chatPlaces(
     home: BotHome,
-    chat: Pick<CliChat, 'id' | 'title'>
+    chat: Pick<CliChat, 'id'>,
+    fresh = false
   ): Promise<{ items: CliItem[]; places: ChatPlace[] }> {
+    await this.localBot(home, fresh)
     const [items, work, rows] = await Promise.all([
-      this.chatItems(home, chat.id),
-      this.work(home).catch(() => [] as CliWork[]),
+      this.chatItems(home, chat.id, fresh),
+      this.work(home, fresh).catch(() => [] as CliWork[]),
       this.deps.rows()
     ])
     const places = new Map<string, ChatPlace>()
@@ -226,17 +274,23 @@ export class BotCenter {
       for (let bot = queue.shift(); bot; bot = queue.shift()) {
         const home = (bot.id && homes.get(`id:${bot.id}`)) || homes.get(`name:${bot.name}`) || null
         const selector = { id: bot.id, name: bot.name }
-        const [items, work] = await Promise.all([
+        let readFailed = false
+        const failure =
+          <T>(fallback: T) =>
+          () => {
+            readFailed = true
+            return fallback
+          }
+        const [items, asking, work] = await Promise.all([
           this.deps.cli
             .read(['bot', 'item', 'list'], { '--bot': botSelector(selector) }, fresh)
             .then(parseItems)
-            .catch(() => {
-              failed += 1
-              return [] as CliItem[]
-            }),
-          this.work(selector).catch(() => [] as CliWork[])
+            .catch(failure([] as CliItem[])),
+          // Read apart, every page: the open list holds only the newest 50 items.
+          this.needsYou(selector, fresh).catch(failure([] as CliItem[])),
+          this.work(selector, fresh).catch(() => [] as CliWork[])
         ])
-        const asking = items.filter((i) => i.status === 'needs_you')
+        if (readFailed) failed += 1
         let agents: LiveAgent[] = []
         if (asking.length && home) agents = await this.deps.agentsIn(home.id).catch(() => [])
         for (const item of asking) {
@@ -252,7 +306,10 @@ export class BotCenter {
           name: bot.name,
           agent: bot.agent,
           paused: bot.paused,
-          openItems: items.filter((i) => i.status !== 'done' && i.status !== 'canceled').length,
+          openItems: Math.max(
+            items.filter((i) => i.status !== 'done' && i.status !== 'canceled').length,
+            asking.length
+          ),
           needsYou: asking.length,
           working: live.length,
           workspaceId: home?.id ?? null
@@ -289,6 +346,25 @@ export class BotCenter {
       at
     }
   }
+}
+
+/**
+ * What the panel and the status bar must notice: the counts, and each question by its item, its
+ * question event and when it changed. Two answers with the same counts but a question replaced
+ * differ here.
+ */
+export function botsSignature(overview: BotsOverview | null): string | null {
+  if (!overview?.available) return null
+  return JSON.stringify({
+    needsYou: overview.questions.length,
+    workers: liveWorkers(overview),
+    questions: overview.questions.map((q) => [q.bot, q.item, q.eventId, q.since])
+  })
+}
+
+/** Workers running now, for the status bar. */
+export function liveWorkers(overview: BotsOverview): number {
+  return overview.workers.filter((w) => w.live && /working|running/i.test(w.state)).length
 }
 
 /** `owner/repo#n` of a pull request URL: the repository's name and the number, or null. */

@@ -29,9 +29,15 @@ import {
   T0,
   WORK_CHAT,
   WORKER_DISPATCH,
+  cliEnvelope,
+  fakeSecrets,
   write,
   writeBotHome
 } from './test-fixtures.ts'
+import { OrcaReader } from './orca-cli.ts'
+import { BotCenter, botsSignature } from './rollup.ts'
+import { payloadDispatchId, preambleDispatchIds } from './parsers/builder.ts'
+import type { BotsOverview } from './protocol.ts'
 
 async function cli(args: string[], needsYou = false) {
   const fake = fakeBotCli({ workerWorkspace: 'export-button', needsYou })
@@ -112,8 +118,11 @@ test('bots: a question’s text is masked before it reaches the panel', () => {
 test('bots: work list keeps local workers and their workspace names', async () => {
   const work = parseWork(await cli(['bot', 'work', 'list', `--bot=${BOT_ID}`, '--json']))
   assert.deepEqual(
-    work.map((w) => [w.dispatchId, w.workspace, w.state, w.sourceTitle]),
-    [[WORKER_DISPATCH, 'export-button', 'working', 'Export work']]
+    work.map((w) => [w.dispatchId, w.workspace, w.state, w.sourceChatId]),
+    [
+      [WORKER_DISPATCH, 'export-button', 'working', null],
+      ['ctx_0000000000b3', 'other-chat-ws', 'completed', null]
+    ]
   )
 })
 
@@ -291,12 +300,144 @@ test('bots: a Needs you question carries its decisions and where to answer it', 
   assert.equal(botQuestion('Helper Bot', items[0]!, { workspaceId: null, terminalId: null }), null)
 })
 
-test('bots: a chat’s workers are the ones its items started or that it asked for', async () => {
+test('bots: a chat’s workers are matched by chat and dispatch ids, never by a title two chats share', async () => {
   const items = parseItems(await cli(['bot', 'item', 'list', `--bot=${BOT_ID}`, `--chat=${WORK_CHAT}`]))
   const work = parseWork(await cli(['bot', 'work', 'list', `--bot=${BOT_ID}`]))
+  // work-3 was asked for by a chat with the same title: it is not this chat's.
   assert.deepEqual(
-    chatWorkers({ title: 'Export work' }, items, work).map((w) => w.id),
+    chatWorkers({ id: WORK_CHAT }, items, work).map((w) => w.id),
     ['work-1']
   )
-  assert.deepEqual(chatWorkers({ title: 'Home' }, [], work), [])
+  assert.deepEqual(chatWorkers({ id: HOME_CHAT }, [], work), [])
+  // Items of another chat (same title) never lend their dispatches.
+  assert.deepEqual(chatWorkers({ id: HOME_CHAT }, items, work), [])
+  // Work the CLI ties to a chat by its id joins that chat.
+  const tied = parseWork({
+    items: [{ id: 'w9', title: 't', state: 'working', source: { source: 'chat', title: 'x', chatId: HOME_CHAT } }]
+  })
+  assert.deepEqual(
+    chatWorkers({ id: HOME_CHAT }, [], tied).map((w) => w.id),
+    ['w9']
+  )
+})
+
+test('bots: every field shown of a bot, chat, item, question, worker or report is masked before it is cut', () => {
+  const token = fakeSecrets.githubToken('Q')
+  const key = fakeSecrets.anthropic
+  const long = 'x'.repeat(400)
+  const items = parseItems({
+    items: [
+      {
+        number: 4,
+        title: `Rotate ${token}`,
+        status: 'needs_you',
+        chat: { id: WORK_CHAT, title: `Chat ${key}` },
+        question: {
+          eventId: 'e4',
+          text: `Use ${key}?`,
+          gist: `Use the key ${key} again?`,
+          decisions: [
+            {
+              question: `Paste ${token} into the vault?`,
+              replies: [{ label: `Yes, ${token}`, detail: `${long} ${key}`, recommended: true }]
+            }
+          ]
+        },
+        links: [
+          {
+            kind: 'dispatch',
+            ref: WORKER_DISPATCH,
+            title: `Worker ${token}`,
+            state: 'completed',
+            startedAt: T0,
+            settledAt: T0 + 1,
+            report: { subject: `Done with ${key}`, body: `body ${token}` }
+          }
+        ]
+      }
+    ]
+  })
+  const work = parseWork({ items: [{ id: 'w', title: `Work ${token}`, state: 'working', workspace: 'ws' }] })
+  const chats = parseChats({ chats: [{ id: 'c1', title: `Title ${key}` }] })
+  const milestones = chatMilestones(items, () => null)
+  const shown = JSON.stringify({ items, work, chats, milestones })
+  for (const secret of [token, key]) assert.ok(!shown.includes(secret), `${secret.slice(0, 6)}… is masked everywhere`)
+  // A secret near the cut is masked whole, never left half visible after the cut.
+  const cut = parseItems({ items: [{ number: 5, title: `${'y'.repeat(290)} ${token}`, status: 'planned' }] })
+  assert.ok(!cut[0]!.title.includes(token.slice(0, 8)), cut[0]!.title)
+})
+
+test('bots: a worker preamble hands a session its dispatch; agent mail names the dispatch it reports on', () => {
+  assert.deepEqual(
+    preambleDispatchIds(
+      `Do it.\norca orchestration send --task-id task_1 --dispatch-id ${WORKER_DISPATCH} --outcome x`
+    ),
+    [WORKER_DISPATCH]
+  )
+  assert.deepEqual(preambleDispatchIds('no dispatch here, ctx_mentioned only'), [])
+  assert.equal(
+    payloadDispatchId(`Subject: done\n[Payload: {"taskId":"task_1","dispatchId":"${WORKER_DISPATCH}"}]`),
+    WORKER_DISPATCH
+  )
+  assert.equal(payloadDispatchId(`"dispatchId":"${WORKER_DISPATCH}" without a payload`), null)
+  assert.equal(payloadDispatchId('[Payload: {"dispatchId":"not-a-dispatch"}]'), null)
+})
+
+test('bots: Needs you questions are read page after page, so an old one is never hidden behind newer items', async () => {
+  const calls: string[][] = []
+  const old = { number: 2, title: 'Old', status: 'needs_you', question: { eventId: 'e2', gist: 'Still waiting?' } }
+  const runner = async (args: readonly string[]) => {
+    calls.push([...args])
+    const cursor = args.find((a) => a.startsWith('--cursor='))
+    if (cursor === '--cursor=1797000000000:40') return cliEnvelope({ items: [old] })
+    const fresh = Array.from({ length: 3 }, (_, i) => ({ number: 40 + i, title: `New ${i}`, status: 'needs_you' }))
+    return cliEnvelope({ items: fresh, nextCursor: '1797000000000:40' })
+  }
+  const center = new BotCenter({
+    cli: new OrcaReader(runner, () => T0),
+    now: () => T0,
+    platform: process.platform,
+    rows: async () => [],
+    agentsIn: async () => []
+  })
+  const asking = await center.needsYou({ id: BOT_ID, name: 'Helper Bot' })
+  assert.deepEqual(
+    asking.map((i) => i.number),
+    [40, 41, 42, 2]
+  )
+  assert.ok(
+    calls.every((a) => a.includes('--status=needs_you') && a.includes('--limit=100')),
+    calls.map((a) => a.join(' ')).join('\n')
+  )
+  assert.equal(calls.length, 2, 'the second page has no cursor: reading stops')
+})
+
+test('bots: a question replaced by another with the same count still changes what the panel is told', () => {
+  const overview = (eventId: string, since: number): BotsOverview => ({
+    available: true,
+    notice: null,
+    bots: [],
+    workers: [],
+    at: 0,
+    questions: [
+      {
+        id: 'Helper Bot#8',
+        bot: 'Helper Bot',
+        item: 8,
+        title: 't',
+        context: '',
+        decisions: [],
+        chatTitle: null,
+        since,
+        eventId,
+        workspaceId: null,
+        terminalId: null
+      }
+    ]
+  })
+  const first = botsSignature(overview('e1', T0))
+  assert.notEqual(first, botsSignature(overview('e2', T0)), 'a new question event')
+  assert.notEqual(first, botsSignature(overview('e1', T0 + 1)), 'the item changed')
+  assert.equal(first, botsSignature(overview('e1', T0)))
+  assert.equal(botsSignature(null), null)
 })

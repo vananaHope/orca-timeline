@@ -27,7 +27,7 @@ const READ_COMMANDS: readonly (readonly string[])[] = [
 ]
 
 /** Flags a read command may carry, always as one `--flag=value` argument (or alone, for switches). */
-const VALUE_FLAGS = new Set(['--bot', '--id', '--chat', '--status', '--limit'])
+const VALUE_FLAGS = new Set(['--bot', '--id', '--chat', '--status', '--limit', '--cursor'])
 const SWITCHES = new Set(['--json', '--all'])
 
 /**
@@ -105,6 +105,15 @@ function orcaDirs(env: NodeJS.ProcessEnv, platform: NodeJS.Platform, home: strin
 }
 
 /**
+ * A path absolute on its own: on Windows only a drive path (`C:\\…`) or a UNC share
+ * (`\\\\server\\share\\…`), never a rooted path (`\\tools`) that depends on the current drive.
+ */
+export function fullyAbsolute(path: string, platform: NodeJS.Platform = process.platform): boolean {
+  if (platform !== 'win32') return posix.isAbsolute(path)
+  return /^[A-Za-z]:[\\/]/.test(path) || /^[\\/]{2}[^\\/?.]+[\\/][^\\/]+/.test(path)
+}
+
+/**
  * The absolute path of `orca`. On Windows only a real `orca.exe` (never a `.cmd` shim, which would
  * need a shell); elsewhere an absolute executable file. `SESSION_TIMELINE_ORCA` (or Orca's own
  * `ORCA_CLI_COMMAND`) may name one, absolute only.
@@ -117,13 +126,17 @@ export function resolveOrca(options: ResolveOptions = {}): string {
   const api = platform === 'win32' ? win32 : posix
   for (const configured of [env.SESSION_TIMELINE_ORCA?.trim(), env.ORCA_CLI_COMMAND?.trim()]) {
     if (!configured) continue
-    if (api.isAbsolute(configured) && isFile(configured) && (platform !== 'win32' || /\.exe$/i.test(configured)))
+    if (
+      fullyAbsolute(configured, platform) &&
+      isFile(configured) &&
+      (platform !== 'win32' || /\.exe$/i.test(configured))
+    )
       return configured
   }
   const name = platform === 'win32' ? 'orca.exe' : 'orca'
   const seen = new Set<string>()
   for (const dir of [...orcaDirs(env, platform, home), ...pathEntries(env, platform)]) {
-    if (!api.isAbsolute(dir)) continue
+    if (!fullyAbsolute(dir, platform)) continue
     const key = platform === 'win32' ? dir.toLowerCase() : dir
     if (seen.has(key)) continue
     seen.add(key)
@@ -182,23 +195,49 @@ export const runOrca: OrcaRunner = (args) =>
       return
     }
     execFile(executable, [...args], orcaExecOptions(), (error, stdout, stderr) => {
-      // The CLI prints a JSON envelope even when it fails; the parser reads its error.
-      if (!error || (typeof stdout === 'string' && stdout.trim().startsWith('{'))) return resolve(stdout)
-      const e = error as NodeJS.ErrnoException & { killed?: boolean }
-      const reason = e.killed
-        ? 'orca timed out'
-        : e.code === 'ENOENT'
-          ? 'orca CLI not found'
-          : /maxBuffer/i.test(e.message)
-            ? 'orca printed too much'
-            : (String(stderr).trim().split('\n')[0] ?? e.message)
-      reject(new CommandError(reason || 'orca failed', e.code === 'ENOENT' ? 'unavailable' : 'action_failed'))
+      try {
+        resolve(runOutput(error, stdout, stderr))
+      } catch (failed) {
+        reject(failed)
+      }
     })
   })
 
+/**
+ * The output of a finished run, only when it exited with 0: a run that failed is an error even
+ * when it printed a whole `ok: true` envelope. A failed run's own error envelope gives the reason.
+ */
+export function runOutput(error: Error | null, stdout: unknown, stderr: unknown): string {
+  if (!error) return typeof stdout === 'string' ? stdout : String(stdout ?? '')
+  const e = error as NodeJS.ErrnoException & { killed?: boolean }
+  const reason = e.killed ? 'orca timed out' : (envelopeError(stdout) ?? failureReason(e, stderr))
+  throw new CommandError(reason || 'orca failed', e.code === 'ENOENT' ? 'unavailable' : 'action_failed')
+}
+
+/** Why a run failed, from its error and its standard error. */
+function failureReason(e: NodeJS.ErrnoException, stderr: unknown): string {
+  return e.code === 'ENOENT'
+    ? 'orca CLI not found'
+    : /maxBuffer/i.test(e.message)
+      ? 'orca printed too much'
+      : (String(stderr).trim().split('\n')[0] ?? e.message)
+}
+
+/** The CLI's own error message, when a failed run printed its JSON error envelope. */
+export function envelopeError(stdout: unknown): string | null {
+  if (typeof stdout !== 'string' || !stdout.trim().startsWith('{')) return null
+  try {
+    parseEnvelope(stdout)
+    return 'orca failed'
+  } catch (error) {
+    return error instanceof Error ? error.message : 'orca failed'
+  }
+}
+
 /** An `orca … --json` answer: its `result`, or the CLI's own error. */
 export function parseEnvelope(stdout: string): unknown {
-  if (stdout.length > ORCA_MAX_OUTPUT_BYTES) throw new CommandError('orca printed too much', 'action_failed')
+  if (Buffer.byteLength(stdout, 'utf8') > ORCA_MAX_OUTPUT_BYTES)
+    throw new CommandError('orca printed too much', 'action_failed')
   let parsed: unknown
   try {
     parsed = JSON.parse(stdout)

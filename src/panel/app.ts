@@ -19,7 +19,16 @@ import type {
   Turn,
   WorkspaceRef
 } from '../protocol'
-import { botsLine, isPullUrl, mailLine, milestoneTone, replyText, sourceTag } from './bots'
+import {
+  botsLine,
+  isPullUrl,
+  mailLine,
+  milestoneTone,
+  replyText,
+  sourceTag,
+  switchEffects,
+  type ShownPlace
+} from './bots'
 import { copyText, h, icon } from '../ui/dom'
 import { ago, clock, duration, stamp } from '../ui/format'
 import { cachedThumb, dataUrlBytes, fillThumb, loadImage } from '../ui/images'
@@ -223,6 +232,27 @@ function refreshSession(): void {
 const sessionSheet = (sheet: Sheet) =>
   sheet.kind !== 'settings' && sheet.kind !== 'botQuestions' && sheet.kind !== 'botQuestion'
 
+/** Where the panel is now, for `switchEffects`. */
+const shownPlace = (): ShownPlace => ({
+  workspace: state.workspace?.id ?? state.workspace?.name ?? null,
+  mode: state.mode,
+  key: state.selectedKey
+})
+
+/** Applies what a switch from `before` to where the panel is now drops (`switchEffects`). */
+function afterSwitch(before: ShownPlace) {
+  const effects = switchEffects(before, shownPlace())
+  if (effects.forgetShots) forgetShots()
+  if (effects.resetSession) resetSession()
+  if (effects.closeQuestions && sheets.some(questionSheet)) {
+    sheets.drop(questionSheet)
+    restoreAt = null
+  }
+}
+
+/** The bot question sheets: they belong to bot mode and close when the panel leaves it. */
+const questionSheet = (sheet: Sheet) => sheet.kind === 'botQuestions' || sheet.kind === 'botQuestion'
+
 /** Forgets what the panel showed of the previous session: its timeline, card, open turns and sheets. */
 function resetSession() {
   state.expanded.clear()
@@ -257,6 +287,7 @@ async function loadSessions() {
   try {
     const result = await orca.plugin.request('sessions.list')
     if (seq !== sessionsSeq) return
+    const before = shownPlace()
     const workspaceChanged =
       (result.workspace?.id ?? result.workspace?.name) !== (state.workspace?.id ?? state.workspace?.name)
     state.workspace = result.workspace
@@ -264,15 +295,11 @@ async function loadSessions() {
     state.mode = result.mode ?? 'workspace'
     state.bot = result.bot ?? null
     state.error = null
-    if (workspaceChanged) {
-      state.pinned = false
-      forgetShots()
-    }
+    if (workspaceChanged) state.pinned = false
     const stillThere = state.selectedKey && result.sessions.some((s) => s.key === state.selectedKey)
-    const previous = state.selectedKey
     if (!state.pinned || !stillThere) state.selectedKey = result.selectedKey
-    // Another session or workspace took the place: nothing of the previous one stays open on top of it.
-    if (workspaceChanged || state.selectedKey !== previous) resetSession()
+    // Another session, workspace or mode took the place: nothing of the previous one stays on show.
+    afterSwitch(before)
     state.loading = false
     render()
     refreshSession()
@@ -457,10 +484,12 @@ async function saveSetting(key: string, value: string | number | boolean) {
 // ---------- actions ----------
 
 function selectSession(key: string) {
+  const before = shownPlace()
   state.selectedKey = key
   state.pinned = true
   state.menuOpen = false
-  resetSession()
+  // The previous chat's shots go now, before the new chat's are asked for.
+  afterSwitch(before)
   render()
   refreshSession()
   void loadShots()
@@ -510,7 +539,7 @@ function stepShot(delta: -1 | 1) {
 /** Opens one shot large in an editor tab. */
 async function openShotTab(shot: Shot) {
   try {
-    await orca.plugin.request('compare.open', { before: shot.id })
+    await orca.plugin.request('compare.open', { before: shot.id, key: state.selectedKey })
   } catch (error) {
     toast(`Could not open the shot: ${message(error)}`)
   }
@@ -529,7 +558,11 @@ async function saveShot(shot: Shot) {
 async function openLarge() {
   if (!state.before || !state.after) return
   try {
-    await orca.plugin.request('compare.open', { before: state.before.id, after: state.after.id })
+    await orca.plugin.request('compare.open', {
+      before: state.before.id,
+      after: state.after.id,
+      key: state.selectedKey
+    })
   } catch (error) {
     toast(`Could not open the comparison: ${message(error)}`)
   }

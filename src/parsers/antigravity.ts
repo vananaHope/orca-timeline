@@ -43,7 +43,8 @@ export function parseAntigravityEntries(
     if (type === 'USER_INPUT') {
       const source = asString(entry.source)
       if (source && source !== 'USER_EXPLICIT' && source !== 'USER') continue
-      builder.user(userRequest(asString(entry.content) ?? ''), at)
+      const raw = asString(entry.content) ?? ''
+      builder.user(userRequest(raw), at, raw)
     } else if (type === 'PLANNER_RESPONSE') {
       const content = asString(entry.content)
       if (content) builder.assistantText(content, at)

@@ -61,15 +61,19 @@ workspace mode, exactly as above. What it adds comes from the `orca` CLI, read-o
   transcript recorded in its terminal; the chat active last is picked automatically.
 - **Milestones** between the turns of the You ↔ bot conversation: `⚙ Claude 작업 시작 · #12`,
   `✓ Claude 완료 · #12 · <report subject>`, `⎇ PR owner/repo#34 · #12`, `✓ #12 완료 · <title>`, `? #12 질문 · …`. A
-  worker's own `worker_done` mail is hidden when a milestone already says the same. A press opens the details with
+  worker's own `worker_done` mail is hidden only when the milestone of that same worker (the dispatch named in the
+  mail's payload) already says it. A press opens the details with
   the report, the pull request and the worker's workspace and branch, and **Open workspace** / **Open PR** /
   **Copy**.
-- **Deliverables** gather the chat's workers: their shots (one large, or two in the compare slider), the files they
+- **Deliverables** gather the chat's workers, tied to it by chat and dispatch ids (never by a chat title another
+  chat may share), and only what each did for its dispatch (the transcript its preamble handed the dispatch to, in
+  the time it ran): their shots (one large, or two in the compare slider), the files they
   wrote (tagged with the worker; open in an editor in the worker's workspace, or copy the path), their commits, and
   the pull requests with the merge commit found in a registered repository (**Open PR** opens only
   `https://github.com/<owner>/<repo>/pull/<n>`).
 - **Questions (N waiting)**: the blue pinned card lists the items of local bots that need you, and the status bar
-  reads `? N needs you · M workers`. A question opens with its options (the recommended one marked), **Copy** for
+  reads `? N needs you · M workers`. Needs you items are read page after page, so an old one never hides behind
+  newer items, and a question replaced by another shows at once even when the count stays the same. A question opens with its options (the recommended one marked), **Copy** for
   each option, a box to write your own answer and **Copy my answer**, and **Go to the chat**. The panel never
   sends anything for you: you paste the answer in the bot's chat yourself.
 - **Bots & Workers** (the third tab): every local bot with its chats and waiting questions, and the running
@@ -144,15 +148,20 @@ The plugin runs as a `trusted-worker` (its own Node process with your user accou
 
 - In bot mode it runs your installed `orca` CLI with five read-only commands only: `bot list`, `bot chats`,
   `bot item list`, `bot item show` and `bot work list`, always with `--json` and values joined as `--flag=value`
-  (`--bot`, `--id`, `--chat`, `--status`, `--limit`, `--all`; a value may not start with `-` or hold control
-  characters). Anything else, such as `orchestration send` or `bot item set`, cannot be built. Only a verified
-  absolute `orca` is run (`orca.exe` on Windows, the Orca install folder first), without a shell, `windowsHide`,
-  killed after 8 seconds, at most 2 MiB of output, with the variables that tie a process to an Orca terminal or a
+  (`--bot`, `--id`, `--chat`, `--status`, `--limit`, `--cursor`, `--all`; a value may not start with `-` or hold
+  control characters). Anything else, such as `orchestration send` or `bot item set`, cannot be built. Only a
+  verified absolute `orca` is run (`orca.exe` on Windows, a drive or UNC path, the Orca install folder first),
+  without a shell, `windowsHide`, killed after 8 seconds, at most 2 MiB (UTF-8 bytes) of output, read only when it
+  exited with 0, with the variables that tie a process to an Orca terminal or a
   remote server (`ORCA_TERMINAL_HANDLE`, `ORCA_AGENT_SESSION_ID`, `ORCA_PAIRING_CODE`, …) removed. Set
   `SESSION_TIMELINE_ORCA` to an absolute path to pick a specific binary. Remote bots, remote dispatches and workers
-  on a paired server are left out. Report text goes through the same masking as transcripts. A worker's file is
-  opened only after the same checks as above, plus: the worker still belongs to the chat, and Orca still lists its
-  workspace with the same id and path. A worker's shots are tied to the focused bot home like any other shot.
+  on a paired server are left out, and a focused bot home is read only when Orca lists it on this computer and
+  this computer's `orca bot list` has its bot. Every text shown from the CLI goes through the same masking as
+  transcripts, before it is cut. A worker's file is opened only after the same checks as above, plus, read again
+  from the CLI with no cache: the same bot and chat, the chat still links that worker's dispatch, and the worker
+  still works in the same workspace (same id and path); a CLI that cannot answer refuses it. A worker's shots get
+  an id only after its time and dispatch filters keep them, tied to the focused bot home; a comparison may name
+  only shots the same workspace and session listing showed.
 - It never launches agents or types into terminals (no `agent:launch`, `terminal:send`) and makes no network calls.
   The status bar item is the manifest's own `statusBarItems` entry, updated with `statusBar.update`.
 - Transcripts and screenshots are only read. The only files it writes are temporary compare files in

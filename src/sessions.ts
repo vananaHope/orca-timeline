@@ -150,7 +150,13 @@ export function chatSessions(
   return [...out, ...sessions.filter((s) => !claimed.has(s.key))]
 }
 
-export type FocusedWorkspace = { ref: WorkspaceRef; contextId: string | null }
+/** `hostId`: where Orca says the workspace lives (`local`, or a paired host); null when not listed. */
+export type FocusedWorkspace = { ref: WorkspaceRef; contextId: string | null; hostId?: string | null }
+
+/** A workspace on this computer: no host, or Orca's `local`. */
+export function isLocalHost(hostId: string | null | undefined): boolean {
+  return !hostId || hostId === 'local'
+}
 
 export class SessionTracker {
   private readonly deps: SessionTrackerDeps
@@ -191,6 +197,7 @@ export class SessionTracker {
     const row = matchWorkspace(context, await this.workspaceRows())
     return {
       contextId: context.workspaceId ?? null,
+      hostId: row ? (row.hostId ?? null) : null,
       ref: {
         id: row?.id ?? null,
         name: row?.name ?? context.displayName,
@@ -359,7 +366,8 @@ export class SessionTracker {
         return !cwd || botRoot(cwd) === workspaceBot
       })
     ).map((s) => ({ ...s, title: sessionTitle(s.title) || `${s.agent} ${s.sessionId.slice(0, 8)}` }))
-    list = await this.withChats(ref, list)
+    // A bot home on a paired host is not this computer's: its chats are never read.
+    if (isLocalHost(focused.hostId)) list = await this.withChats(ref, list)
     for (const s of list) this.sessionInfo.set(s.key, s)
     this.listed = { workspace: SessionTracker.workspaceKey(focused), keys: new Set(list.map((s) => s.key)) }
     return { workspace: ref, sessions: list, selectedKey: list[0]?.key ?? null }

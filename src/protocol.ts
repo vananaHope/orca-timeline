@@ -22,6 +22,8 @@ export type Turn = {
   files?: string[]
   /** In a bot chat: this prompt is agent mail (a worker's `worker_done`, another bot's reply), drawn as a milestone row. */
   mail?: MailRef
+  /** Agent mail only: the dispatch its payload reports on (`ctx_…`), to tell one worker's mail from another's. */
+  dispatchId?: string
 }
 
 /** One piece of Orca agent mail a bot chat received: its kind (`worker_done`, `handoff`, …), sender and subject. */
@@ -182,6 +184,8 @@ export type Milestone = {
   prUrl: string | null
   /** The worker's workspace, when known; `live` while `workspace.list` still has it. */
   workspace: { id: string | null; name: string; branch: string | null; live: boolean } | null
+  /** A worker's milestone: its dispatch and the retries of it, to match the worker's own mail. */
+  dispatchIds?: string[]
 }
 
 /** One decision of a bot's Needs you question, with its quick replies. */
@@ -198,6 +202,8 @@ export type BotQuestion = {
   decisions: BotDecision[]
   chatTitle: string | null
   since: number
+  /** The question's own event: a new question on the same item has a new one. */
+  eventId: string | null
   /** Where to answer it in Orca: the bot's home workspace, and the chat's terminal when Orca runs it. */
   workspaceId: string | null
   terminalId: string | null
@@ -424,7 +430,8 @@ declare module 'orca' {
      * editor: two shots compare, `before` alone (no `after`) is shown large.
      */
     'compare.open': {
-      input: { before: string; after?: string | null }
+      /** `key`: the session whose listing showed the shots; only shots that listing showed can be named. */
+      input: { before: string; after?: string | null; key?: string | null }
       output: { opened: boolean; path: string; relativePath: string }
     }
     /** The shot or two a compare file's token stands for; unknown tokens are refused. */

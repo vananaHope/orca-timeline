@@ -636,7 +636,7 @@ export function botChatEntries(cwd: string, sessionId: string): unknown[] {
         'Subject: Export button done',
         'Task ID: task_0000000000a1',
         'Added the export button and its test.',
-        '[Payload: {"files":1}]'
+        `[Payload: {"dispatchId":"${WORKER_DISPATCH}","taskId":"task_0000000000a1","outcome":"succeeded"}]`
       ].join('\n')
     ),
     user(
@@ -792,7 +792,11 @@ export function fakeBotCli(options: { workerWorkspace: string; needsYou?: boolea
     }
     if (command === 'bot item list') {
       const chat = flag('--chat')
-      return cliEnvelope({ items: items.filter((i) => !chat || i.chat.id === chat), counts: {} })
+      const status = flag('--status')
+      return cliEnvelope({
+        items: items.filter((i) => (!chat || i.chat.id === chat) && (!status || i.status === status)),
+        counts: {}
+      })
     }
     if (command === 'bot work list') {
       return cliEnvelope({
@@ -807,6 +811,18 @@ export function fakeBotCli(options: { workerWorkspace: string; needsYou?: boolea
             server: null,
             pr: null,
             startedAt: T0 + 2 * 60_000,
+            source: { source: 'app', title: 'Export work' }
+          },
+          {
+            // Another chat's work that happens to share this chat's title: never this chat's worker.
+            id: 'work-3',
+            title: 'Same title, other chat',
+            agent: 'claude',
+            state: 'completed',
+            dispatchId: 'ctx_0000000000b3',
+            workspace: 'other-chat-ws',
+            server: null,
+            startedAt: T0,
             source: { source: 'app', title: 'Export work' }
           },
           {

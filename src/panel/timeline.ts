@@ -52,16 +52,18 @@ type Entry = { at: number; turn?: Turn; shot?: Shot; commit?: CommitRef; milesto
 export const SAME_EVENT_MS = 10 * 60 * 1000
 
 /**
- * The turns of a bot chat to draw: a worker's `worker_done` mail is left out when a milestone
- * already shows a worker finishing within `SAME_EVENT_MS` of it (the milestone has its report,
- * pull request and workspace).
+ * The turns of a bot chat to draw: a worker's `worker_done` mail is left out only when a milestone
+ * already shows that same worker finishing (its dispatch, from the mail's payload) within
+ * `SAME_EVENT_MS` of it; the milestone has its report, pull request and workspace. A mail that
+ * names no dispatch, or another worker's, stays.
  */
 export function withoutDoubledMail(turns: readonly Turn[], milestones: readonly Milestone[]): Turn[] {
-  const settled = milestones.filter((m) => m.kind === 'done' || m.kind === 'failed').map((m) => m.at)
+  const settled = milestones.filter((m) => (m.kind === 'done' || m.kind === 'failed') && m.dispatchIds?.length)
   if (!settled.length) return [...turns]
-  return turns.filter(
-    (t) => t.mail?.kind !== 'worker_done' || !settled.some((at) => Math.abs(at - t.at) <= SAME_EVENT_MS)
-  )
+  return turns.filter((t) => {
+    if (t.mail?.kind !== 'worker_done' || !t.dispatchId) return true
+    return !settled.some((m) => m.dispatchIds!.includes(t.dispatchId!) && Math.abs(m.at - t.at) <= SAME_EVENT_MS)
+  })
 }
 
 /** True when an entry shows under `filter`. */

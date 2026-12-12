@@ -24,16 +24,19 @@ const MATCH_WINDOW_MS = 2 * 60 * 1000
 /** A worker's `worker_done` mail and the CLI's record of that worker finishing are one event. */
 export const SAME_EVENT_MS = 10 * 60 * 1000
 
+/** One line of text to show: secrets masked first (before folding and cutting), then cut to `max`. */
 function text(value: unknown, max = TITLE_CHARS): string {
   if (typeof value !== 'string') return ''
-  const flat = value.replace(/\s+/g, ' ').trim()
+  const flat = redact(value.slice(0, 64 * 1024))
+    .replace(/\s+/g, ' ')
+    .trim()
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat
 }
 
 /** Multi-line text, secrets masked, cut to `max`. */
 function body(value: unknown, max = TEXT_CHARS): string {
   if (typeof value !== 'string') return ''
-  const masked = redact(value.replace(/\r\n?/g, '\n')).trim()
+  const masked = redact(value.slice(0, 64 * 1024).replace(/\r\n?/g, '\n')).trim()
   return masked.length > max ? `${masked.slice(0, max - 1)}…` : masked
 }
 
@@ -169,7 +172,7 @@ export type CliDispatch = {
   prUrl: string | null
 }
 
-export type ItemQuestion = { gist: string; context: string; decisions: BotDecision[] }
+export type ItemQuestion = { eventId: string | null; gist: string; context: string; decisions: BotDecision[] }
 
 export type CliItem = {
   number: number
@@ -231,7 +234,8 @@ function parseQuestion(raw: unknown): ItemQuestion | null {
     .join('\n\n')
   const gist = text(q.gist, 300) || decisions[0]?.question || text(q.text, 300)
   if (!gist && !decisions.length) return null
-  return { gist, context, decisions }
+  const eventId = typeof q.eventId === 'string' && /^[\w:.-]{1,100}$/.test(q.eventId) ? q.eventId : null
+  return { eventId, gist, context, decisions }
 }
 
 function parseItem(raw: unknown): CliItem | null {
@@ -302,8 +306,23 @@ export type CliWork = {
   workspace: string | null
   prUrl: string | null
   startedAt: number | null
-  /** The chat that asked for it, by title. */
-  sourceTitle: string | null
+  /** The chat that asked for it, when the CLI names it by id (never by its title, which two chats may share). */
+  sourceChatId: string | null
+}
+
+function chatIdOf(value: unknown): string | null {
+  return typeof value === 'string' && /^[\w:-]{1,100}$/.test(value) ? value : null
+}
+
+/** A dispatch id (`ctx_…`) as Orca prints it. */
+export function dispatchIdOf(value: unknown): string | null {
+  return typeof value === 'string' && /^ctx_[\w-]{1,64}$/.test(value) ? value : null
+}
+
+/** `orca bot item list --json`: the cursor of the next page, when there is one. */
+export function nextCursor(result: unknown): string | null {
+  const cursor = record(result)?.nextCursor
+  return typeof cursor === 'string' && /^[\w:.]{1,120}$/.test(cursor) ? cursor : null
 }
 
 /** `orca bot work list --json`: the bot's workers on this computer (a paired server's are left out). */
@@ -322,7 +341,7 @@ export function parseWork(result: unknown): CliWork[] {
       workspace: text(w.workspace, 200) || null,
       prUrl: pullUrl(w.pr),
       startedAt: num(w.startedAt),
-      sourceTitle: text(record(w.source)?.title) || null
+      sourceChatId: chatIdOf(record(w.source)?.chatId ?? record(record(w.source)?.chat)?.id)
     })
   }
   return out
@@ -453,7 +472,12 @@ export function chatMilestones(
   for (const item of items) {
     for (const d of item.dispatches) {
       const workspace = placeOf(d)
-      const base = { item: item.number, agent: d.agent, workspace }
+      const base = {
+        item: item.number,
+        agent: d.agent,
+        workspace,
+        dispatchIds: [d.ref, ...(d.latest ? [d.latest] : [])]
+      }
       if (d.startedAt) {
         out.push({
           ...base,
@@ -543,17 +567,22 @@ export function botQuestion(
     decisions: q?.decisions.length ? q.decisions : q?.gist ? [{ question: q.gist, options: [], multi: false }] : [],
     chatTitle: item.chatTitle,
     since: item.updatedAt,
+    eventId: q?.eventId ?? null,
     workspaceId: where.workspaceId,
     terminalId: where.terminalId
   }
 }
 
-/** Workers whose work belongs to a chat: started by its items, or asked for from it. */
-export function chatWorkers(
-  chat: Pick<CliChat, 'title'>,
-  items: readonly CliItem[],
-  work: readonly CliWork[]
-): CliWork[] {
-  const refs = new Set(items.flatMap((i) => i.dispatches.flatMap((d) => [d.ref, d.latest ?? d.ref])))
-  return work.filter((w) => (w.dispatchId && refs.has(w.dispatchId)) || (w.sourceTitle && w.sourceTitle === chat.title))
+/**
+ * Workers whose work belongs to a chat, by stable ids only: a dispatch of one of the chat's items
+ * (the list is read with `--chat=<id>`), or work the CLI says that chat id asked for. Never by
+ * the chat's title, which another chat may share.
+ */
+export function chatWorkers(chat: Pick<CliChat, 'id'>, items: readonly CliItem[], work: readonly CliWork[]): CliWork[] {
+  const refs = new Set(
+    items
+      .filter((i) => i.chatId !== null && sameTerminal(i.chatId, chat.id))
+      .flatMap((i) => i.dispatches.flatMap((d) => [d.ref, d.latest ?? d.ref]))
+  )
+  return work.filter((w) => (w.dispatchId && refs.has(w.dispatchId)) || (w.sourceChatId && w.sourceChatId === chat.id))
 }

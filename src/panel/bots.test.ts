@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { BotsOverview, Milestone, Turn } from '../protocol'
-import { botsLine, isPullUrl, mailLine, milestoneTone, replyText, sourceTag } from './bots'
+import { botsLine, isPullUrl, mailLine, milestoneTone, replyText, sourceTag, switchEffects } from './bots'
 import { buildTimeline, filterCount, SAME_EVENT_MS, withoutDoubledMail } from './timeline'
 
 const BASE = new Date(2026, 11, 12, 9, 0).getTime()
@@ -65,17 +65,48 @@ test('bot timeline: milestones sit between the turns by time; mail rows never fo
   assert.equal(filterCount(turns, [], [], 'all'), 5)
 })
 
-test('bot timeline: a worker_done mail next to the worker’s done milestone shows once, as the milestone', () => {
-  const done = turn('m1', 'user', 20, { kind: 'worker_done', from: '11111111', subject: 'Export done' })
-  const far = turn('m2', 'user', 60, { kind: 'worker_done', from: '22222222', subject: 'Other done' })
+test('bot timeline: a worker_done mail hides only behind the same worker’s done milestone', () => {
+  const A = 'ctx_00000000000a'
+  const B = 'ctx_00000000000b'
+  const mail = (id: string, m: number, dispatchId?: string): Turn => ({
+    ...turn(id, 'user', m, { kind: 'worker_done', from: '11111111', subject: 'Done' }),
+    ...(dispatchId ? { dispatchId } : {})
+  })
+  const settledA = { ...milestone('settle', 19, 'done'), dispatchIds: [A] }
   const reply = turn('m3', 'user', 21, { kind: 'handoff', from: 'Reviewer Bot', subject: 'Merged' })
-  const kept = withoutDoubledMail([done, far, reply], [milestone('settle', 19, 'done')])
+  const kept = withoutDoubledMail(
+    [mail('same', 20, A), mail('other', 20, B), mail('unnamed', 20), mail('late', 60, A), reply],
+    [settledA]
+  )
   assert.deepEqual(
     kept.map((t) => t.id),
-    ['m2', 'm3']
+    ['other', 'unnamed', 'late', 'm3'],
+    'another worker’s mail, a mail naming no dispatch, and one far from the milestone all stay'
   )
-  assert.equal(withoutDoubledMail([done], []).length, 1, 'without milestones (no CLI) the mail stays')
+  // A milestone with no dispatch (an older answer) hides nothing.
+  assert.equal(withoutDoubledMail([mail('same', 20, A)], [milestone('settle', 19, 'done')]).length, 1)
+  assert.equal(withoutDoubledMail([mail('same', 20, A)], []).length, 1, 'without milestones (no CLI) the mail stays')
   assert.ok(SAME_EVENT_MS >= 5 * 60_000)
+})
+
+test('bot panel: a switch of mode drops the question sheets; any switch drops the old shots at once', () => {
+  const bot = { workspace: 'wl-bot', mode: 'bot' as const, key: 'claude:chat-a' }
+  assert.deepEqual(switchEffects(bot, { ...bot, key: 'claude:chat-b' }), {
+    resetSession: true,
+    forgetShots: true,
+    closeQuestions: false
+  })
+  assert.deepEqual(switchEffects(bot, { workspace: 'wl-code', mode: 'workspace', key: 'claude:c1' }), {
+    resetSession: true,
+    forgetShots: true,
+    closeQuestions: true
+  })
+  assert.deepEqual(switchEffects(bot, { ...bot, mode: 'workspace' }), {
+    resetSession: false,
+    forgetShots: true,
+    closeQuestions: true
+  })
+  assert.deepEqual(switchEffects(bot, { ...bot }), { resetSession: false, forgetShots: false, closeQuestions: false })
 })
 
 test('bot panel: mail lines, tones, quick reply text and the only links it opens', () => {

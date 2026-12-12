@@ -34,6 +34,11 @@ export type ParsedTranscript = {
   links: LinkRef[]
   references: IssueRef[]
   imagePaths: { path: string; at: number }[]
+  /**
+   * The Orca dispatches this session was given, from the worker preamble of its prompts
+   * (`--dispatch-id ctx_…`), oldest first: which part of a worker's transcript is which dispatch.
+   */
+  dispatches?: { id: string; at: number }[]
   /** User prompts in the parsed range; a huge file's tail holds only its newest ones. */
   userPromptCount: number
   /** Epoch ms of each user prompt in the parsed range, oldest first (0 when unknown). */
@@ -122,8 +127,32 @@ export function parseTranscriptFile(
     title: value.title ?? head.title,
     firstPrompt: head.firstPrompt ?? value.firstPrompt,
     startedAt: head.startedAt ?? value.startedAt,
+    dispatches: [...(head.dispatches ?? []), ...(value.dispatches ?? [])]
+      .filter((d, i, all) => all.findIndex((o) => o.id === d.id && o.at === d.at) === i)
+      .sort((a, b) => a.at - b.at)
+      .slice(-MAX_DISPATCHES),
     truncated: true
   }
+}
+
+const MAX_DISPATCHES = 50
+const ID = 'ctx_[\\w-]{1,64}'
+
+/** The dispatch ids a worker preamble hands a session (`--dispatch-id ctx_…`), in order. */
+export function preambleDispatchIds(text: string): string[] {
+  const out: string[] = []
+  for (const m of text.matchAll(new RegExp(`--dispatch-id[ =]+(${ID})\\b`, 'g'))) {
+    if (!out.includes(m[1]!)) out.push(m[1]!)
+  }
+  return out
+}
+
+/** The dispatch an agent mail's `[Payload: {…}]` reports on, or null. */
+export function payloadDispatchId(text: string): string | null {
+  const at = text.search(/\[Payload\s*:\s*\{/)
+  if (at < 0) return null
+  const m = new RegExp(`"dispatchId"\\s*:\\s*"(${ID})"`).exec(text.slice(at, at + 8000))
+  return m ? m[1]! : null
 }
 
 export function parseJsonlText(text: string): Record<string, unknown>[] {
@@ -210,6 +239,7 @@ export class TurnBuilder {
   userPromptCount = 0
   readonly promptTimes: number[] = []
   firstPrompt: string | null = null
+  readonly dispatches: { id: string; at: number }[] = []
   startedAt: number | null = null
   updatedAt: number | null = null
 
@@ -258,7 +288,8 @@ export class TurnBuilder {
     this.openQuestionCall = null
   }
 
-  user(text: string, at: number) {
+  /** A prompt: `text` as the parser cleaned it; `raw` as recorded, for the dispatch ids cleaning removes. */
+  user(text: string, at: number, raw: string = text) {
     // Injected blocks, Orca notices and mail boilerplate go: a turn of nothing else is no turn.
     const clean = cleanMessage(text)
     if (!clean) return
@@ -268,6 +299,12 @@ export class TurnBuilder {
     this.userPromptCount += 1
     this.promptTimes.push(at)
     if (this.firstPrompt === null) this.firstPrompt = preview(redact(clean), 2000)
+    const mailDispatch = payloadDispatchId(raw)
+    if (!mailDispatch) {
+      for (const id of preambleDispatchIds(raw)) {
+        if (this.dispatches.length < MAX_DISPATCHES) this.dispatches.push({ id, at })
+      }
+    }
     this.scan(clean, at)
     this.current = {
       id: this.nextId('user', at),
@@ -277,7 +314,8 @@ export class TurnBuilder {
       text: '',
       tools: [],
       texts: [clean],
-      moreTools: 0
+      moreTools: 0,
+      ...(mailDispatch ? { dispatchId: mailDispatch } : {})
     }
     this.flush()
   }
@@ -457,6 +495,7 @@ export class TurnBuilder {
       links: this.links.list(),
       references: mergeReferences(this.refs),
       imagePaths: [...this.images].map(([path, at]) => ({ path, at })),
+      dispatches: this.dispatches,
       userPromptCount: this.userPromptCount,
       promptTimes: this.promptTimes,
       startedAt: this.startedAt,

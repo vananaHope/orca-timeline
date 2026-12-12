@@ -1,12 +1,13 @@
 // Bot mode end to end over Orca's mock host: a bot home's chats, their milestones, the workers'
 // deliverables rolled up, the questions, and the read-only `orca` CLI (a fake, synthetic answers).
-import { mkdirSync, readFileSync, renameSync, rmSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { ANSWER_BUDGET_BYTES, jsonBytes } from './budget.ts'
 import type { GitRunner } from './git.ts'
 import {
   botChatEntries,
+  cliEnvelope,
   fakeBotCli,
   HOME_CHAT,
   iso,
@@ -34,11 +35,23 @@ async function until(check: () => boolean, label: string, ms = 4000): Promise<vo
   }
 }
 
+/** The worker preamble Orca types into a dispatched worker's first prompt (synthetic ids). */
+function preamble(task: string, dispatch: string | null): string {
+  return dispatch
+    ? `${task}\n\norca orchestration send --type worker_done --task-id task_0000000000a1 --dispatch-id ${dispatch} --outcome succeeded`
+    : task
+}
+
 /** A worker's transcript in its own workspace: it writes a file and saves a screenshot. */
-function workerEntries(cwd: string, sessionId: string): unknown[] {
+function workerEntries(cwd: string, sessionId: string, dispatch: string | null = WORKER_DISPATCH): unknown[] {
   const base = { cwd, sessionId, isSidechain: false, userType: 'external' }
   return [
-    { ...base, type: 'user', timestamp: iso(3), message: { role: 'user', content: 'Build the export button.' } },
+    {
+      ...base,
+      type: 'user',
+      timestamp: iso(3),
+      message: { role: 'user', content: preamble('Build the export button.', dispatch) }
+    },
     {
       ...base,
       type: 'assistant',
@@ -80,7 +93,11 @@ function workerEntries(cwd: string, sessionId: string): unknown[] {
   ]
 }
 
-function setup(options: { needsYou?: boolean; fail?: boolean } = {}) {
+type Runner = (args: readonly string[]) => Promise<string>
+
+function setup(
+  options: { needsYou?: boolean; fail?: boolean; wrap?: (runner: Runner) => Runner; botHostId?: string } = {}
+) {
   const box = sandbox()
   const botHome = writeBotHome(box.env)
   writeClaude(box.env, botHome, 'chat-session', botChatEntries(botHome, 'chat-session'))
@@ -93,7 +110,8 @@ function setup(options: { needsYou?: boolean; fail?: boolean } = {}) {
   mkdirSync(join(repo, '.git'), { recursive: true })
   const code = join(box.root, 'code')
   writeClaude(box.env, code, 'c1')
-  const cli = fakeBotCli({ workerWorkspace: 'export-button', ...options })
+  const cli = fakeBotCli({ workerWorkspace: 'export-button', needsYou: options.needsYou, fail: options.fail })
+  const runner = options.wrap ? options.wrap(cli.runner) : cli.runner
   const gitCalls: { args: readonly string[]; cwd: string }[] = []
   const git: GitRunner = async (args, cwd) => {
     gitCalls.push({ args, cwd })
@@ -104,7 +122,15 @@ function setup(options: { needsYou?: boolean; fail?: boolean } = {}) {
     return `${R}${'e'.repeat(40)}${F}eeeeeee${F}${Math.floor((T0 + 10 * 60_000) / 1000)}${F}feat: export button\n\nsrc/export.ts\n`
   }
   const rows = [
-    { id: 'wl-bot', kind: 'folder', name: 'helper', project: null, path: botHome, branch: null, hostId: 'local' },
+    {
+      id: 'wl-bot',
+      kind: 'folder',
+      name: 'helper',
+      project: null,
+      path: botHome,
+      branch: null,
+      hostId: options.botHostId ?? 'local'
+    },
     {
       id: 'wl-worker',
       kind: 'worktree',
@@ -117,7 +143,7 @@ function setup(options: { needsYou?: boolean; fail?: boolean } = {}) {
     { id: 'wl-app', kind: 'worktree', name: 'app', project: 'app', path: repo, branch: 'main', hostId: 'local' },
     { id: 'wl-code', kind: 'folder', name: 'code', project: 'code', path: code, branch: 'main', hostId: 'local' }
   ]
-  const worker = createWorker({ env: box.env, now: () => NOW, git, orca: cli.runner, runner: async () => '{}' })
+  const worker = createWorker({ env: box.env, now: () => NOW, git, orca: runner, runner: async () => '{}' })
   const host = mockHost({
     settings: { screenshotsDir: join(box.root, 'screenshots'), summaryEnabled: false },
     results: {
@@ -300,7 +326,7 @@ test('bot mode: worker shots are listed and read only while the bot home has the
       timeline.shots.some((s) => s.id === shot.id),
       'it shows in the chat’s timeline'
     )
-    const single = await worker.request('compare.open', { before: shot.id })
+    const single = await worker.request('compare.open', { before: shot.id, key: 'claude:chat-session' })
     assert.equal(single.opened, true)
     const { token } = JSON.parse(readFileSync(single.path, 'utf8')) as { token: string }
     assert.equal((await worker.request('compare.resolve', { token })).mode, 'single')
@@ -386,7 +412,10 @@ test('bot mode: questions and workers of every local bot; the status bar counts 
     )
     assert.deepEqual(
       overview.workers.map((x) => [x.id, x.live, x.workspaceId]),
-      [[WORKER_DISPATCH, true, 'wl-worker']],
+      [
+        [WORKER_DISPATCH, true, 'wl-worker'],
+        ['ctx_0000000000b3', false, null]
+      ],
       'a paired server’s worker is left out'
     )
     await until(
@@ -419,6 +448,240 @@ test('bot mode: without the orca CLI a bot home falls back to its local transcri
     assert.match(overview.notice ?? '', /orca CLI not found/)
     const d = await worker.request('session.deliverables', { key: 'claude:chat-session' })
     assert.equal(d.workers, undefined)
+  } finally {
+    await worker.deactivate()
+    box.dispose()
+  }
+})
+
+/** A wrapped fake CLI whose answers a test changes as it goes. */
+function liveCli() {
+  const state = { unlink: false, moveTo: null as string | null, fail: false, reads: [] as string[][] }
+  const wrap =
+    (runner: Runner): Runner =>
+    async (args) => {
+      state.reads.push([...args])
+      if (state.fail) throw new Error('orca is gone')
+      const out = await runner(args)
+      const command = args.filter((a) => !a.startsWith('--')).join(' ')
+      const envelope = JSON.parse(out) as { result?: { items?: Record<string, unknown>[] } }
+      if (state.unlink && command === 'bot item list') {
+        for (const item of envelope.result?.items ?? []) item.links = []
+      }
+      if (state.moveTo && command === 'bot work list') {
+        for (const w of envelope.result?.items ?? []) if (w.dispatchId === WORKER_DISPATCH) w.workspace = state.moveTo
+      }
+      return JSON.stringify(envelope)
+    }
+  return { state, wrap }
+}
+
+test('bot mode: a worker file opens only while the CLI, read again uncached, still ties it to this chat', async () => {
+  const live = liveCli()
+  const { box, botHome, host, worker: w } = setup({ wrap: live.wrap })
+  const worker = await mountWorker({ default: w.activate, deactivate: w.deactivate }, { host })
+  const open = () =>
+    worker.request('file.open', { key: 'claude:chat-session', path: 'src/export.ts', worker: WORKER_DISPATCH })
+  const chatReads = () => live.state.reads.filter((a) => a.includes('item') && a.includes(`--chat=${WORK_CHAT}`)).length
+  try {
+    await worker.request('sessions.list')
+    await worker.request('session.deliverables', { key: 'claude:chat-session' })
+    const before = chatReads()
+    assert.deepEqual(await open(), { opened: true })
+    assert.ok(chatReads() > before, 'the chat’s items are read again for the open, not from the cache')
+    const opened = host.callsOf('editor.open').length
+
+    // The chat no longer links the worker's dispatch.
+    live.state.unlink = true
+    await assert.rejects(open(), /not one this session wrote/)
+    live.state.unlink = false
+
+    // The dispatch now works in another workspace.
+    live.state.moveTo = 'app'
+    await assert.rejects(open(), /not one this session wrote/)
+    live.state.moveTo = null
+
+    // The CLI cannot answer: refused, never opened from what was known before.
+    live.state.fail = true
+    await assert.rejects(open(), /not one this session wrote|not in the focused workspace/)
+    live.state.fail = false
+
+    // The bot home now holds another bot.
+    writeFileSync(join(botHome, 'bot.json'), JSON.stringify({ id: 'other-bot', name: 'Helper Bot', agent: 'claude' }))
+    await assert.rejects(open(), /not one this session wrote|not in the focused workspace/)
+    assert.equal(host.callsOf('editor.open').length, opened, 'nothing was opened after the first')
+  } finally {
+    await worker.deactivate()
+    box.dispose()
+  }
+})
+
+test('bot mode: a worker’s shots are approved only when in its time; compare names only shots its listing showed', async () => {
+  const { box, host, worker: w } = setup()
+  // The worker project's convention folder: one shot while it worked, one from hours before.
+  const shots = join(box.root, 'screenshots', 'app')
+  const inside = write(join(shots, 'during.png'), png())
+  const outside = write(join(shots, 'long-before.png'), png())
+  utimesSync(inside, new Date(T0 + 10 * 60_000), new Date(T0 + 10 * 60_000))
+  utimesSync(outside, new Date(T0 - 5 * 60 * 60_000), new Date(T0 - 5 * 60 * 60_000))
+  const worker = await mountWorker({ default: w.activate, deactivate: w.deactivate }, { host })
+  try {
+    await worker.request('sessions.list')
+    const listed = await worker.request('shots.list', { key: 'claude:chat-session' })
+    const names = listed.shots.map((s) => s.fileName)
+    assert.ok(names.includes('during.png'), names.join(', '))
+    assert.ok(!names.includes('long-before.png'), 'a shot outside the worker’s time is never listed')
+    const during = listed.shots.find((s) => s.fileName === 'during.png')!
+
+    // Listed for this chat: it opens with this chat's key, never with another chat's or none.
+    assert.equal((await worker.request('compare.open', { before: during.id, key: 'claude:chat-session' })).opened, true)
+    await worker.request('shots.list', { key: `claude:chat-${HOME_CHAT}` })
+    await assert.rejects(
+      worker.request('compare.open', { before: during.id, key: `claude:chat-${HOME_CHAT}` }),
+      /listed shot/
+    )
+    await assert.rejects(worker.request('compare.open', { before: during.id }), /listed shot/)
+  } finally {
+    await worker.deactivate()
+    box.dispose()
+  }
+})
+
+test('bot mode: roll-up reads only the worker’s dispatch: its own transcript and its own time', async () => {
+  const { box, wsWorker, host, worker: w } = setup()
+  // Another session in the same workspace, never handed this dispatch, writes a file.
+  const stray = workerEntries(wsWorker, 'w2', null).map((e) =>
+    JSON.parse(JSON.stringify(e).replace(/export\.ts/g, 'stray.ts'))
+  )
+  write(join(wsWorker, 'src', 'stray.ts'), 'stray')
+  writeClaude(box.env, wsWorker, 'w2', stray)
+  // The worker's own transcript writes one more file long after the dispatch settled.
+  const late = { cwd: wsWorker, sessionId: 'w1', isSidechain: false, userType: 'external' }
+  writeClaude(box.env, wsWorker, 'w1', [
+    ...workerEntries(wsWorker, 'w1'),
+    {
+      ...late,
+      type: 'assistant',
+      timestamp: iso(90),
+      message: {
+        role: 'assistant',
+        content: [
+          { type: 'tool_use', id: 'w9', name: 'Write', input: { file_path: join(wsWorker, 'late.ts'), content: 'x' } }
+        ]
+      }
+    },
+    {
+      ...late,
+      type: 'user',
+      timestamp: iso(91),
+      message: {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: 'w9', content: 'File created successfully' }]
+      }
+    }
+  ])
+  write(join(wsWorker, 'late.ts'), 'late')
+  const worker = await mountWorker({ default: w.activate, deactivate: w.deactivate }, { host })
+  try {
+    await worker.request('sessions.list')
+    const d = await worker.request('session.deliverables', { key: 'claude:chat-session' })
+    assert.deepEqual(
+      d.files.map((f) => f.path),
+      ['src/export.ts'],
+      'neither another session’s file nor a file from after the dispatch'
+    )
+    assert.deepEqual(
+      d.workers?.map((x) => x.id),
+      [WORKER_DISPATCH],
+      'a worker of another chat with the same title is not this chat’s'
+    )
+    await assert.rejects(
+      worker.request('file.open', { key: 'claude:chat-session', path: 'src/stray.ts', worker: WORKER_DISPATCH }),
+      /not one this session wrote/
+    )
+  } finally {
+    await worker.deactivate()
+    box.dispose()
+  }
+})
+
+test('bot mode: a bot home on a paired host, or a bot this computer’s list leaves out, is never read', async () => {
+  for (const variant of ['remote-host', 'unlisted-bot'] as const) {
+    const {
+      box,
+      botHome,
+      host,
+      worker: w,
+      cli
+    } = setup({ botHostId: variant === 'remote-host' ? 'paired-1' : 'local' })
+    if (variant === 'unlisted-bot') {
+      writeFileSync(
+        join(botHome, 'bot.json'),
+        JSON.stringify({ id: 'not-listed', name: 'Helper Bot', agent: 'claude' })
+      )
+    }
+    const worker = await mountWorker({ default: w.activate, deactivate: w.deactivate }, { host })
+    try {
+      const list = await worker.request('sessions.list')
+      assert.ok(
+        list.sessions.every((s) => !s.chat),
+        `${variant}: no chat of it`
+      )
+      const timeline = await worker.request('session.timeline', { key: 'claude:chat-session' })
+      assert.deepEqual(timeline.milestones ?? [], [], variant)
+      const d = await worker.request('session.deliverables', { key: 'claude:chat-session' })
+      assert.equal(d.workers, undefined, variant)
+      const read = cli.calls.filter(
+        (a) => a[1] === 'chats' || (a[1] === 'item' && a.some((x) => x.startsWith('--chat=')))
+      )
+      assert.deepEqual(read, [], `${variant}: its chats and items are never read`)
+    } finally {
+      await worker.deactivate()
+      box.dispose()
+    }
+  }
+})
+
+test('bot mode: a worker’s mail carries its dispatch; a long chat keeps its newest milestones', async () => {
+  // Sixty settled workers with long reports: more milestones than the budget holds.
+  const many = Array.from({ length: 60 }, (_, i) => ({
+    number: 100 + i,
+    title: `Item ${i}`,
+    status: 'done',
+    chat: { id: WORK_CHAT, kind: 'chat', title: 'Export work' },
+    links: [
+      {
+        kind: 'dispatch',
+        ref: `ctx_${String(i).padStart(12, '0')}`,
+        title: `Worker ${i}`,
+        state: 'completed',
+        agent: 'claude',
+        host: null,
+        startedAt: T0 + i * 1000,
+        settledAt: T0 + i * 1000 + 500,
+        report: { subject: `Report ${i}`, body: 'r'.repeat(3000) }
+      }
+    ],
+    createdAt: T0,
+    updatedAt: T0 + i * 1000 + 500,
+    closedAt: T0 + i * 1000 + 500
+  }))
+  const wrap =
+    (runner: Runner): Runner =>
+    async (args) =>
+      args.includes(`--chat=${WORK_CHAT}`) ? cliEnvelope({ items: many }) : runner(args)
+  const { box, host, worker: w } = setup({ wrap })
+  const worker = await mountWorker({ default: w.activate, deactivate: w.deactivate }, { host })
+  try {
+    await worker.request('sessions.list')
+    const timeline = await worker.request('session.timeline', { key: 'claude:chat-session' })
+    const mail = timeline.turns.find((t) => t.mail?.kind === 'worker_done')
+    assert.equal(mail?.dispatchId, WORKER_DISPATCH, 'the mail names the dispatch from its payload')
+    const items = new Set(timeline.milestones?.map((m) => m.item))
+    assert.ok(items.has(159), 'the newest worker is kept')
+    assert.ok(!items.has(100), 'the oldest goes first')
+    const settled = timeline.milestones?.find((m) => m.id === `settle:ctx_${'0'.repeat(10)}59`)
+    assert.deepEqual(settled?.dispatchIds, [`ctx_${'0'.repeat(10)}59`])
   } finally {
     await worker.deactivate()
     box.dispose()
